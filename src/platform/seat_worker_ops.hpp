@@ -20,7 +20,7 @@ namespace peek::platform {
 class SeatWorkerEngine {
 public:
     SeatWorkerEngine() = default;
-    ~SeatWorkerEngine() = default;
+    ~SeatWorkerEngine();
 
     SeatWorkerEngine(const SeatWorkerEngine&) = delete;
     SeatWorkerEngine& operator=(const SeatWorkerEngine&) = delete;
@@ -37,6 +37,10 @@ private:
     [[nodiscard]] core::JsonValue HandleLaunchApp(
         const core::JsonValue& req,
         FileBackedFrameRing& frame_ring);
+    [[nodiscard]] core::JsonValue HandleRunCommand(
+        const core::JsonValue& req);
+    [[nodiscard]] core::JsonValue HandleManageProcess(
+        const core::JsonValue& req);
     [[nodiscard]] core::JsonValue HandleObserve(
         const core::JsonValue& req,
         FileBackedFrameRing& frame_ring);
@@ -83,6 +87,9 @@ private:
     bool host_fallback_mode_{false};
     std::string profile_dir_utf8_;
     UniqueHandle job_handle_;
+    UniqueHandle ext_frame_file_;
+    UniqueHandle ext_frame_map_;
+    std::uint8_t* ext_frame_view_{nullptr};
     mutable std::unordered_set<DWORD> tracked_pids_;
     HWND last_seat_root_hwnd_{nullptr};
     RECT active_cdp_doc_rect_{0, 0, 0, 0};

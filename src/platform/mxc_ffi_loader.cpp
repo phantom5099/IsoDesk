@@ -9,6 +9,7 @@
 #include <sddl.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -349,10 +350,9 @@ void MxcFfiRuntime::StopAndDeprovisionSession(std::string_view sandbox_id) noexc
     fn_state_result_free_(&r2);
 }
 
-bool MxcFfiRuntime::GrantDirectoryAccessToSid(
+bool MxcFfiRuntime::GrantSingleFolderTraverseToSid(
     std::string_view dir_utf8,
-    std::string_view sid_utf8,
-    bool allow_write) noexcept {
+    std::string_view sid_utf8) noexcept {
     if (dir_utf8.empty() || sid_utf8.empty()) {
         return false;
     }
@@ -363,12 +363,25 @@ bool MxcFfiRuntime::GrantDirectoryAccessToSid(
         return false;
     }
 
-    std::wstring wdir = Utf8ToWide(dir_utf8);
+    const std::wstring wdir = Utf8ToWide(dir_utf8);
+    HANDLE hdir = CreateFileW(
+        wdir.c_str(),
+        READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (hdir == INVALID_HANDLE_VALUE) {
+        LocalFree(psid);
+        return false;
+    }
+
     PACL old_dacl = nullptr;
     PSECURITY_DESCRIPTOR psd = nullptr;
-    DWORD rc = GetNamedSecurityInfoW(
-        wdir.c_str(),
-        SE_FILE_OBJECT,
+    DWORD rc = GetSecurityInfo(
+        hdir,
+        SE_KERNEL_OBJECT,
         DACL_SECURITY_INFORMATION,
         nullptr,
         nullptr,
@@ -376,37 +389,237 @@ bool MxcFfiRuntime::GrantDirectoryAccessToSid(
         nullptr,
         &psd);
     if (rc != ERROR_SUCCESS) {
+        CloseHandle(hdir);
         LocalFree(psid);
         return false;
     }
 
+    // Never overwrite an existing explicit ACE for `psid` (e.g. if an ancestor was itself mounted RW).
+    if (old_dacl != nullptr) {
+        ACL_SIZE_INFORMATION acl_info{};
+        if (GetAclInformation(old_dacl, &acl_info, sizeof(acl_info), AclSizeInformation)) {
+            for (DWORD i = 0; i < acl_info.AceCount; ++i) {
+                void* ace_ptr = nullptr;
+                if (GetAce(old_dacl, i, &ace_ptr) && ace_ptr != nullptr) {
+                    const auto* hdr = static_cast<const ACE_HEADER*>(ace_ptr);
+                    if ((hdr->AceFlags & INHERITED_ACE) == 0 && hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                        const auto* allow_ace = static_cast<const ACCESS_ALLOWED_ACE*>(ace_ptr);
+                        if (EqualSid(psid, const_cast<SID*>(reinterpret_cast<const SID*>(&allow_ace->SidStart)))) {
+                            if (psd != nullptr) LocalFree(psd);
+                            CloseHandle(hdir);
+                            LocalFree(psid);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // O(1) single-inode DACL write via SetKernelObjectSecurity (never walks C:\Users\<user> subtree!).
     EXPLICIT_ACCESSW ea{};
-    ea.grfAccessPermissions = allow_write
-        ? (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE)
-        : (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+    ea.grfAccessPermissions =
+        FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE;
     ea.grfAccessMode = GRANT_ACCESS;
-    ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    ea.grfInheritance = NO_INHERITANCE;
     ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
     ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
     ea.Trustee.ptstrName = static_cast<LPWSTR>(psid);
 
+    BOOL ok = FALSE;
     PACL new_dacl = nullptr;
     rc = SetEntriesInAclW(1, &ea, old_dacl, &new_dacl);
     if (rc == ERROR_SUCCESS && new_dacl != nullptr) {
-        rc = SetNamedSecurityInfoW(
-            wdir.data(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            nullptr,
-            nullptr,
-            new_dacl,
-            nullptr);
+        SECURITY_DESCRIPTOR new_sd{};
+        if (InitializeSecurityDescriptor(&new_sd, SECURITY_DESCRIPTOR_REVISION) &&
+            SetSecurityDescriptorDacl(&new_sd, TRUE, new_dacl, FALSE)) {
+            SECURITY_DESCRIPTOR_CONTROL ctrl{};
+            DWORD rev = 0;
+            if (psd != nullptr && GetSecurityDescriptorControl(psd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED)) {
+                SetSecurityDescriptorControl(&new_sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+            }
+            ok = SetKernelObjectSecurity(hdir, DACL_SECURITY_INFORMATION, &new_sd);
+        }
         LocalFree(new_dacl);
     }
 
     if (psd != nullptr) LocalFree(psd);
+    CloseHandle(hdir);
     LocalFree(psid);
-    return rc == ERROR_SUCCESS;
+    return ok != FALSE;
+}
+
+void MxcFfiRuntime::RevokeSingleFolderAccessForSid(
+    std::string_view dir_utf8,
+    std::string_view sid_utf8) noexcept {
+    if (dir_utf8.empty() || sid_utf8.empty()) {
+        return;
+    }
+
+    PSID psid = nullptr;
+    const std::wstring wsid = Utf8ToWide(sid_utf8);
+    if (!ConvertStringSidToSidW(wsid.c_str(), &psid) || psid == nullptr) {
+        return;
+    }
+
+    const std::wstring wdir = Utf8ToWide(dir_utf8);
+    HANDLE hdir = CreateFileW(
+        wdir.c_str(),
+        READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (hdir == INVALID_HANDLE_VALUE) {
+        LocalFree(psid);
+        return;
+    }
+
+    PACL old_dacl = nullptr;
+    PSECURITY_DESCRIPTOR psd = nullptr;
+    if (GetSecurityInfo(
+            hdir,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr,
+            nullptr,
+            &old_dacl,
+            nullptr,
+            &psd) == ERROR_SUCCESS) {
+        EXPLICIT_ACCESSW ea{};
+        ea.grfAccessPermissions = GENERIC_ALL;
+        ea.grfAccessMode = REVOKE_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        ea.Trustee.ptstrName = static_cast<LPWSTR>(psid);
+
+        PACL new_dacl = nullptr;
+        if (SetEntriesInAclW(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS && new_dacl != nullptr) {
+            SECURITY_DESCRIPTOR new_sd{};
+            if (InitializeSecurityDescriptor(&new_sd, SECURITY_DESCRIPTOR_REVISION) &&
+                SetSecurityDescriptorDacl(&new_sd, TRUE, new_dacl, FALSE)) {
+                SECURITY_DESCRIPTOR_CONTROL ctrl{};
+                DWORD rev = 0;
+                if (psd != nullptr && GetSecurityDescriptorControl(psd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED)) {
+                    SetSecurityDescriptorControl(&new_sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+                }
+                (void)SetKernelObjectSecurity(hdir, DACL_SECURITY_INFORMATION, &new_sd);
+            }
+            LocalFree(new_dacl);
+        }
+        if (psd != nullptr) LocalFree(psd);
+    }
+    CloseHandle(hdir);
+    LocalFree(psid);
+}
+
+bool MxcFfiRuntime::GrantDirectoryAccessToSid(
+    std::string_view dir_utf8,
+    std::string_view sid_utf8,
+    bool allow_write,
+    std::vector<std::string>* out_ancestor_dirs_utf8) noexcept {
+    if (dir_utf8.empty() || sid_utf8.empty()) {
+        return false;
+    }
+
+    auto grant_leaf = [&](const std::filesystem::path& leaf_path) -> bool {
+        PSID psid = nullptr;
+        const std::wstring wsid = Utf8ToWide(sid_utf8);
+        if (!ConvertStringSidToSidW(wsid.c_str(), &psid) || psid == nullptr) {
+            return false;
+        }
+
+        std::wstring wdir = leaf_path.wstring();
+        PACL old_dacl = nullptr;
+        PSECURITY_DESCRIPTOR psd = nullptr;
+        DWORD rc = GetNamedSecurityInfoW(
+            wdir.c_str(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr,
+            nullptr,
+            &old_dacl,
+            nullptr,
+            &psd);
+        if (rc != ERROR_SUCCESS) {
+            LocalFree(psid);
+            return false;
+        }
+
+        EXPLICIT_ACCESSW ea{};
+        ea.grfAccessPermissions = allow_write
+            ? (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE)
+            : (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        ea.Trustee.ptstrName = static_cast<LPWSTR>(psid);
+
+        PACL new_dacl = nullptr;
+        rc = SetEntriesInAclW(1, &ea, old_dacl, &new_dacl);
+        if (rc == ERROR_SUCCESS && new_dacl != nullptr) {
+            SECURITY_INFORMATION sec_info = DACL_SECURITY_INFORMATION;
+            SECURITY_DESCRIPTOR_CONTROL ctrl{};
+            DWORD rev = 0;
+            if (psd != nullptr && GetSecurityDescriptorControl(psd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED)) {
+                sec_info |= PROTECTED_DACL_SECURITY_INFORMATION;
+            }
+            rc = SetNamedSecurityInfoW(
+                wdir.data(),
+                SE_FILE_OBJECT,
+                sec_info,
+                nullptr,
+                nullptr,
+                new_dacl,
+                nullptr);
+            LocalFree(new_dacl);
+        }
+
+        if (psd != nullptr) LocalFree(psd);
+        LocalFree(psid);
+        return rc == ERROR_SUCCESS;
+    };
+
+    auto grant_ancestors = [&](const std::filesystem::path& start_leaf) {
+        std::error_code ec;
+        std::filesystem::path cur = start_leaf.parent_path();
+        const std::filesystem::path root = start_leaf.root_path();
+        while (!cur.empty() && cur != root && cur != cur.parent_path()) {
+            if (std::filesystem::exists(cur, ec)) {
+                const std::string anc_utf8 = WideToUtf8(cur.wstring());
+                if (GrantSingleFolderTraverseToSid(anc_utf8, sid_utf8) && out_ancestor_dirs_utf8 != nullptr) {
+                    if (std::find(out_ancestor_dirs_utf8->begin(), out_ancestor_dirs_utf8->end(), anc_utf8) ==
+                        out_ancestor_dirs_utf8->end()) {
+                        out_ancestor_dirs_utf8->push_back(anc_utf8);
+                    }
+                }
+            }
+            cur = cur.parent_path();
+        }
+    };
+
+    std::error_code ec;
+    const std::filesystem::path raw_p = std::filesystem::path(Utf8ToWide(dir_utf8)).lexically_normal();
+    if (!grant_leaf(raw_p)) {
+        return false;
+    }
+    grant_ancestors(raw_p);
+
+    const std::filesystem::path canon_p = std::filesystem::weakly_canonical(raw_p, ec);
+    if (!ec && !canon_p.empty() && canon_p != raw_p) {
+        if (grant_leaf(canon_p) && out_ancestor_dirs_utf8 != nullptr) {
+            const std::string canon_utf8 = WideToUtf8(canon_p.wstring());
+            if (std::find(out_ancestor_dirs_utf8->begin(), out_ancestor_dirs_utf8->end(), canon_utf8) ==
+                out_ancestor_dirs_utf8->end()) {
+                out_ancestor_dirs_utf8->push_back(canon_utf8);
+            }
+        }
+        grant_ancestors(canon_p);
+    }
+    return true;
 }
 
 void MxcFfiRuntime::RevokeDirectoryAccessForSid(
@@ -437,17 +650,23 @@ void MxcFfiRuntime::RevokeDirectoryAccessForSid(
         EXPLICIT_ACCESSW ea{};
         ea.grfAccessPermissions = GENERIC_ALL;
         ea.grfAccessMode = REVOKE_ACCESS;
-        ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        ea.grfInheritance = NO_INHERITANCE;
         ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
         ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
         ea.Trustee.ptstrName = static_cast<LPWSTR>(psid);
 
         PACL new_dacl = nullptr;
         if (SetEntriesInAclW(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS && new_dacl != nullptr) {
+            SECURITY_INFORMATION sec_info = DACL_SECURITY_INFORMATION;
+            SECURITY_DESCRIPTOR_CONTROL ctrl{};
+            DWORD rev = 0;
+            if (psd != nullptr && GetSecurityDescriptorControl(psd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED)) {
+                sec_info |= PROTECTED_DACL_SECURITY_INFORMATION;
+            }
             (void)SetNamedSecurityInfoW(
                 wdir.data(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                sec_info,
                 nullptr,
                 nullptr,
                 new_dacl,
@@ -463,18 +682,25 @@ void MxcFfiRuntime::PersistActiveSeatForFailSafe(
     std::string_view sandbox_id,
     std::string_view agent_sid,
     std::string_view exchange_dir_utf8,
-    const std::vector<std::string>& mounted_dirs_utf8) noexcept {
+    const std::vector<std::string>& mounted_dirs_utf8,
+    const std::vector<std::string>& ancestor_dirs_utf8) noexcept {
     try {
         std::vector<core::JsonValue> mounts;
         mounts.reserve(mounted_dirs_utf8.size());
         for (const auto& m : mounted_dirs_utf8) {
             mounts.push_back(core::JsonValue::MakeString(m));
         }
+        std::vector<core::JsonValue> ancestors;
+        ancestors.reserve(ancestor_dirs_utf8.size());
+        for (const auto& a : ancestor_dirs_utf8) {
+            ancestors.push_back(core::JsonValue::MakeString(a));
+        }
         core::JsonValue obj = core::JsonValue::MakeObject({
             {"sandbox_id", core::JsonValue::MakeString(sandbox_id)},
             {"agent_sid", core::JsonValue::MakeString(agent_sid)},
             {"exchange_dir", core::JsonValue::MakeString(exchange_dir_utf8)},
             {"mounts", core::JsonValue::MakeArray(std::move(mounts))},
+            {"ancestors", core::JsonValue::MakeArray(std::move(ancestors))},
         });
         std::ofstream out(GetActiveSeatBackupPath(), std::ios::out | std::ios::trunc);
         if (out) {
@@ -507,6 +733,7 @@ void MxcFfiRuntime::RecoverStaleAgentSeatOnStartup() noexcept {
         const std::string agent_sid = doc->GetString("agent_sid");
         const std::string exchange_dir = doc->GetString("exchange_dir");
         const auto mounts = doc->GetStringArray("mounts");
+        const auto ancestors = doc->GetStringArray("ancestors");
 
         if (!sandbox_id.empty()) {
             MxcFfiRuntime mxc;
@@ -514,6 +741,9 @@ void MxcFfiRuntime::RecoverStaleAgentSeatOnStartup() noexcept {
         }
         for (const auto& m : mounts) {
             RevokeDirectoryAccessForSid(m, agent_sid);
+        }
+        for (const auto& a : ancestors) {
+            RevokeSingleFolderAccessForSid(a, agent_sid);
         }
         if (!exchange_dir.empty()) {
             std::filesystem::remove_all(Utf8ToWide(exchange_dir), ec);

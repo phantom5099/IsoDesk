@@ -57,14 +57,14 @@ void TestMcpProtocolAndAgentSeatModel() {
     const auto mounts = args->GetStringArray("mount_paths");
     EXPECT_TRUE(mounts.size() == 2U && mounts[0] == "C:\\Work" && mounts[1] == "D:\\Data");
 
-    // 2. Verify tools/list generates 100% valid parseable JSON with all 7 Desktop-as-MCP tools
+    // 2. Verify tools/list generates 100% valid parseable JSON with all 9 Desktop-as-MCP tools
     const std::string tools_resp = McpProtocol::BuildToolsListResponse("\"req-7\"");
     const auto tools_doc = McpProtocol::ParseJson(tools_resp);
     EXPECT_TRUE(tools_doc.has_value());
     const JsonValue* result_obj = tools_doc->Find("result");
     EXPECT_TRUE(result_obj != nullptr);
     const JsonValue* tools_arr = result_obj->Find("tools");
-    EXPECT_TRUE(tools_arr != nullptr && tools_arr->IsArray() && tools_arr->arr_val.size() == 7U);
+    EXPECT_TRUE(tools_arr != nullptr && tools_arr->IsArray() && tools_arr->arr_val.size() == 9U);
 
     // 3. Verify ToolCall text + image response round-trip
     const std::vector<std::uint8_t> raw_bytes = {0xFFU, 0xD8U, 0xFFU, 0xE0U, 0x00U, 0x10U, 0x4AU};

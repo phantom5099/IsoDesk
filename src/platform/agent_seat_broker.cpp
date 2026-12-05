@@ -155,23 +155,36 @@ core::AgentSeatStatusSnapshot AgentSeatBroker::GetStatusSnapshot() const {
 
 core::Status AgentSeatBroker::EnsureSeatLocked(
     std::string_view preferred_backend,
-    const std::vector<std::string>& mount_paths) {
+    const std::vector<std::string>& mount_paths,
+    std::string_view resolution) {
+    auto persist_all_grants = [&]() {
+        MxcFfiRuntime::PersistActiveSeatForFailSafe(
+            prov_info_.sandbox_id,
+            prov_info_.agent_user_sid,
+            exchange_dir_utf8_,
+            granted_mount_dirs_,
+            granted_ancestor_dirs_);
+    };
+
     if (seat_live_ && worker_pipe_) {
-        // Grant any newly requested mount_paths dynamically
+        // Grant any newly requested mount_paths dynamically (including non-inheriting ancestor traverse ACEs)
         if (!prov_info_.agent_user_sid.empty()) {
             for (const auto& mp : mount_paths) {
                 if (std::find(granted_mount_dirs_.begin(), granted_mount_dirs_.end(), mp) ==
                     granted_mount_dirs_.end()) {
-                    if (MxcFfiRuntime::GrantDirectoryAccessToSid(mp, prov_info_.agent_user_sid, true)) {
+                    if (MxcFfiRuntime::GrantDirectoryAccessToSid(
+                            mp, prov_info_.agent_user_sid, true, &granted_ancestor_dirs_)) {
                         granted_mount_dirs_.push_back(mp);
                     }
                 }
             }
-            MxcFfiRuntime::PersistActiveSeatForFailSafe(
-                prov_info_.sandbox_id,
-                prov_info_.agent_user_sid,
-                exchange_dir_utf8_,
-                granted_mount_dirs_);
+            persist_all_grants();
+        }
+        if (!resolution.empty()) {
+            (void)CallWorkerRpcLocked(core::JsonValue::MakeObject({
+                {"op", core::JsonValue::MakeString("hello")},
+                {"resolution", core::JsonValue::MakeString(resolution)},
+            }));
         }
         return {};
     }
@@ -208,6 +221,14 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
     const std::filesystem::path profile_dir = exchange_dir / L"profiles";
     std::filesystem::create_directories(profile_dir, ec);
     std::filesystem::copy_file(worker_src, staged_worker, std::filesystem::copy_options::overwrite_existing, ec);
+    const std::filesystem::path tap_jar_src = ResolveSiblingExecutable(L"isodesk-lwjgl-tap.jar");
+    if (std::filesystem::exists(tap_jar_src, ec)) {
+        std::filesystem::copy_file(
+            tap_jar_src,
+            exchange_dir / L"isodesk-lwjgl-tap.jar",
+            std::filesystem::copy_options::overwrite_existing,
+            ec);
+    }
 
     if (!frame_ring_.OpenOrCreate(ring_path.wstring(), true)) {
         std::scoped_lock slk(status_mutex_);
@@ -247,15 +268,12 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
         // Grant dynamically created Agent SID access to exchange_dir and explicit mount_paths
         (void)MxcFfiRuntime::GrantDirectoryAccessToSid(exchange_dir_utf8_, prov_info_.agent_user_sid, true);
         for (const auto& mp : mount_paths) {
-            if (MxcFfiRuntime::GrantDirectoryAccessToSid(mp, prov_info_.agent_user_sid, true)) {
+            if (MxcFfiRuntime::GrantDirectoryAccessToSid(
+                    mp, prov_info_.agent_user_sid, true, &granted_ancestor_dirs_)) {
                 granted_mount_dirs_.push_back(mp);
             }
         }
-        MxcFfiRuntime::PersistActiveSeatForFailSafe(
-            prov_info_.sandbox_id,
-            prov_info_.agent_user_sid,
-            exchange_dir_utf8_,
-            granted_mount_dirs_);
+        persist_all_grants();
 
         UniqueHandle srv_pipe = AgentIpc::CreateSecurePipeServer(
             worker_pipe_name,
@@ -324,6 +342,7 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
         std::uint32_t worker_session_id = 0;
         if (auto ping_res = CallWorkerRpcLocked(core::JsonValue::MakeObject({
                 {"op", core::JsonValue::MakeString("hello")},
+                {"resolution", core::JsonValue::MakeString(resolution)},
             }));
             ping_res) {
             worker_session_id = static_cast<std::uint32_t>(ping_res->GetInt("session_id", 0));
@@ -445,7 +464,11 @@ void AgentSeatBroker::TeardownSeatLocked() noexcept {
     for (const auto& mp : granted_mount_dirs_) {
         MxcFfiRuntime::RevokeDirectoryAccessForSid(mp, prov_info_.agent_user_sid);
     }
+    for (const auto& ad : granted_ancestor_dirs_) {
+        MxcFfiRuntime::RevokeSingleFolderAccessForSid(ad, prov_info_.agent_user_sid);
+    }
     granted_mount_dirs_.clear();
+    granted_ancestor_dirs_.clear();
     prov_info_ = {};
 
     if (!exchange_dir_utf8_.empty()) {
@@ -508,19 +531,28 @@ core::McpToolCallResult AgentSeatBroker::HandleToolCall(
     if (tool_name == "desktop_seat_ensure") {
         const std::string backend = arguments.GetString("backend", "auto");
         const auto mounts = arguments.GetStringArray("mount_paths");
+        const std::string resolution = arguments.GetString("resolution");
         std::scoped_lock lk(worker_rpc_mutex_);
-        auto st = EnsureSeatLocked(backend, mounts);
+        auto st = EnsureSeatLocked(backend, mounts, resolution);
         if (!st) {
             out.is_error = true;
             out.text_utf8 = "Failed to ensure isolated desktop seat: " + st.error().Format();
             return out;
         }
+        std::string screen_mode = "unknown";
+        if (auto hello_res = CallWorkerRpcLocked(core::JsonValue::MakeObject({
+                {"op", core::JsonValue::MakeString("hello")},
+            }));
+            hello_res) {
+            screen_mode = hello_res->GetString("screen_mode", "unknown");
+        }
         const auto snap = GetStatusSnapshot();
         out.text_utf8 = std::format(
-            "Desktop seat ready.\n- backend: {}\n- session_id: {}\n- agent_user: {}\n- mounted_paths: {}",
+            "Desktop seat ready.\n- backend: {}\n- session_id: {}\n- agent_user: {}\n- screen_mode: {}\n- mounted_paths: {}",
             core::AgentSeatModel::BackendName(snap.backend),
             snap.session_id,
             snap.agent_user_utf8,
+            screen_mode,
             granted_mount_dirs_.size());
         return out;
     }
@@ -630,6 +662,10 @@ core::McpToolCallResult AgentSeatBroker::HandleToolCall(
     }
     if (tool_name == "desktop_launch_app") {
         wreq.SetField("op", core::JsonValue::MakeString("launch_app"));
+    } else if (tool_name == "desktop_run_command") {
+        wreq.SetField("op", core::JsonValue::MakeString("run_command"));
+    } else if (tool_name == "desktop_manage_process") {
+        wreq.SetField("op", core::JsonValue::MakeString("manage_process"));
     } else if (tool_name == "desktop_observe") {
         wreq.SetField("op", core::JsonValue::MakeString("observe"));
     } else if (tool_name == "desktop_act_element") {

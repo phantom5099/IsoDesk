@@ -6,7 +6,9 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <oleauto.h>
+#include <psapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <winhttp.h>
 
 #pragma warning(push, 3)
@@ -18,11 +20,14 @@
 #pragma warning(pop)
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <thread>
+#include <unordered_map>
 
 namespace peek::platform {
 
@@ -138,9 +143,55 @@ HWND DeepestChildAtScreenPoint(HWND parent, POINT screen_pt) noexcept {
 
 } // namespace
 
+SeatWorkerEngine::~SeatWorkerEngine() {
+    if (ext_frame_view_ != nullptr) {
+        UnmapViewOfFile(ext_frame_view_);
+        ext_frame_view_ = nullptr;
+    }
+}
+
 bool SeatWorkerEngine::Initialize(std::string_view profile_dir_utf8, bool host_fallback_mode) noexcept {
     profile_dir_utf8_.assign(profile_dir_utf8);
     host_fallback_mode_ = host_fallback_mode;
+
+    // Create shared on-demand OpenGL framebuffer slot (`gl_frame.bin`) and expose env vars for child apps/JVMs
+    if (!profile_dir_utf8_.empty()) {
+        std::error_code ec;
+        const std::filesystem::path prof_path(Utf8ToWide(profile_dir_utf8_));
+        const std::filesystem::path gl_bin = prof_path / L"gl_frame.bin";
+        HANDLE hf = CreateFileW(
+            gl_bin.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            ext_frame_file_.reset(hf);
+            const DWORD total_lo = static_cast<DWORD>(core::kExternalFrameTotalBytes & 0xFFFFFFFFULL);
+            const DWORD total_hi = static_cast<DWORD>((core::kExternalFrameTotalBytes >> 32U) & 0xFFFFFFFFULL);
+            HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READWRITE, total_hi, total_lo, nullptr);
+            if (hm != nullptr) {
+                ext_frame_map_.reset(hm);
+                ext_frame_view_ = static_cast<std::uint8_t*>(
+                    MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, core::kExternalFrameTotalBytes));
+                if (ext_frame_view_ != nullptr) {
+                    auto* hdr = reinterpret_cast<core::AgentExternalFrameHeader*>(ext_frame_view_);
+                    *hdr = core::AgentExternalFrameHeader{};
+                    SetEnvironmentVariableW(L"ISODESK_GL_FRAME_FILE", gl_bin.c_str());
+                }
+            }
+        }
+
+        const std::filesystem::path tap_jar = prof_path.parent_path() / L"isodesk-lwjgl-tap.jar";
+        if (std::filesystem::exists(tap_jar, ec)) {
+            std::wstring jar_fwd = tap_jar.wstring();
+            std::replace(jar_fwd.begin(), jar_fwd.end(), L'\\', L'/');
+            const std::wstring java_opt = L"-javaagent:\"" + jar_fwd + L"\"";
+            SetEnvironmentVariableW(L"JDK_JAVA_OPTIONS", java_opt.c_str());
+        }
+    }
 
     HANDLE hjob = CreateJobObjectW(nullptr, nullptr);
     if (hjob != nullptr) {
@@ -164,6 +215,24 @@ bool SeatWorkerEngine::Initialize(std::string_view profile_dir_utf8, bool host_f
                 return TRUE;
             },
             0);
+
+        // Try upgrading headless display resolution from 1024x768 to 1920x1080 or 1280x800 if supported by display driver
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        for (const auto& [tw, th] : {std::pair{1920, 1080}, std::pair{1280, 800}, std::pair{1280, 720}}) {
+            bool switched = false;
+            for (DWORD idx = 0; EnumDisplaySettingsW(nullptr, idx, &dm); ++idx) {
+                if (static_cast<int>(dm.dmPelsWidth) == tw &&
+                    static_cast<int>(dm.dmPelsHeight) == th &&
+                    dm.dmBitsPerPel >= 24) {
+                    if (ChangeDisplaySettingsW(&dm, 0) == DISP_CHANGE_SUCCESSFUL) {
+                        switched = true;
+                    }
+                    break;
+                }
+            }
+            if (switched) break;
+        }
     }
 
     (void)CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia_));
@@ -176,11 +245,37 @@ core::JsonValue SeatWorkerEngine::ExecuteRpc(
     FileBackedFrameRing& frame_ring) {
     const std::string op = req.GetString("op");
     if (op == "hello") {
+        const std::string res_req = req.GetString("resolution");
+        if (!host_fallback_mode_ && !res_req.empty()) {
+            int rw = 0;
+            int rh = 0;
+            if (const auto xpos = res_req.find_first_of("xX"); xpos != std::string::npos) {
+                rw = std::atoi(res_req.substr(0, xpos).c_str());
+                rh = std::atoi(res_req.substr(xpos + 1U).c_str());
+            }
+            if (rw >= 640 && rh >= 480) {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                for (DWORD idx = 0; EnumDisplaySettingsW(nullptr, idx, &dm); ++idx) {
+                    if (static_cast<int>(dm.dmPelsWidth) == rw &&
+                        static_cast<int>(dm.dmPelsHeight) == rh &&
+                        dm.dmBitsPerPel >= 24) {
+                        (void)ChangeDisplaySettingsW(&dm, 0);
+                        break;
+                    }
+                }
+            }
+        }
         DWORD sess_id = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &sess_id);
+        const std::string mode_str = std::format(
+            "{}x{}",
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN));
         return core::JsonValue::MakeObject({
             {"ok", core::JsonValue::MakeBool(true)},
             {"session_id", core::JsonValue::MakeInt(static_cast<std::int64_t>(sess_id))},
+            {"screen_mode", core::JsonValue::MakeString(mode_str)},
         });
     }
     if (op == "refresh_frame") {
@@ -189,6 +284,12 @@ core::JsonValue SeatWorkerEngine::ExecuteRpc(
     }
     if (op == "launch_app") {
         return HandleLaunchApp(req, frame_ring);
+    }
+    if (op == "run_command") {
+        return HandleRunCommand(req);
+    }
+    if (op == "manage_process") {
+        return HandleManageProcess(req);
     }
     if (op == "observe") {
         return HandleObserve(req, frame_ring);
@@ -215,6 +316,134 @@ void SeatWorkerEngine::RefreshPipFrameOnly(FileBackedFrameRing& frame_ring) noex
     }
 }
 
+namespace {
+
+bool IsConsoleSubsystemBinary(const std::wstring& exe_path) noexcept {
+    std::ifstream f(exe_path, std::ios::binary);
+    if (!f) return false;
+    IMAGE_DOS_HEADER dos{};
+    f.read(reinterpret_cast<char*>(&dos), sizeof(dos));
+    if (!f || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        return false;
+    }
+    f.seekg(dos.e_lfanew, std::ios::beg);
+    DWORD pe_sig = 0;
+    IMAGE_FILE_HEADER fh{};
+    WORD magic = 0;
+    f.read(reinterpret_cast<char*>(&pe_sig), sizeof(pe_sig));
+    f.read(reinterpret_cast<char*>(&fh), sizeof(fh));
+    f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    if (!f || pe_sig != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    f.seekg(dos.e_lfanew, std::ios::beg);
+    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        IMAGE_NT_HEADERS64 nt64{};
+        f.read(reinterpret_cast<char*>(&nt64), sizeof(nt64));
+        return f && nt64.OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    }
+    if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        IMAGE_NT_HEADERS32 nt32{};
+        f.read(reinterpret_cast<char*>(&nt32), sizeof(nt32));
+        return f && nt32.OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    }
+    return false;
+}
+
+std::string ResolveExecutablePathUtf8(std::string_view raw_exe_utf8) {
+    std::string exe_utf8(raw_exe_utf8);
+    if (exe_utf8.find('\\') != std::string::npos || exe_utf8.find('/') != std::string::npos) {
+        return exe_utf8;
+    }
+
+    std::wstring cand = Utf8ToWide(exe_utf8);
+    const std::string low = AsciiLower(exe_utf8);
+    if (!low.ends_with(".exe") && !low.ends_with(".cmd") && !low.ends_with(".bat")) {
+        cand += L".exe";
+    }
+
+    wchar_t found_buf[MAX_PATH * 2]{};
+    const DWORD sp_len = SearchPathW(nullptr, cand.c_str(), nullptr, static_cast<DWORD>(std::size(found_buf)), found_buf, nullptr);
+    if (sp_len > 0 && sp_len < std::size(found_buf)) {
+        return WideToUtf8(found_buf);
+    }
+
+    const std::wstring subkey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + cand;
+    wchar_t reg_buf[MAX_PATH * 2]{};
+    DWORD cb = sizeof(reg_buf);
+    std::error_code ec;
+    if ((RegGetValueW(HKEY_LOCAL_MACHINE, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, reg_buf, &cb) == ERROR_SUCCESS ||
+         (cb = sizeof(reg_buf), RegGetValueW(HKEY_CURRENT_USER, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, reg_buf, &cb) == ERROR_SUCCESS)) &&
+        reg_buf[0] != L'\0' && std::filesystem::exists(reg_buf, ec)) {
+        return WideToUtf8(reg_buf);
+    }
+
+    const std::string lc_low = AsciiLower(WideToUtf8(cand));
+    if (lc_low == "msedge.exe") {
+        static constexpr const wchar_t* kEdgePaths[] = {
+            L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+            L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        };
+        for (const wchar_t* p : kEdgePaths) {
+            if (std::filesystem::exists(p, ec)) return WideToUtf8(p);
+        }
+    } else if (lc_low == "chrome.exe") {
+        static constexpr const wchar_t* kChromePaths[] = {
+            L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        };
+        for (const wchar_t* p : kChromePaths) {
+            if (std::filesystem::exists(p, ec)) return WideToUtf8(p);
+        }
+    }
+    return exe_utf8;
+}
+
+bool ValidateAccessibleWorkingDir(std::string_view cwd_utf8, std::wstring& out_cwd_w, std::string& out_err) {
+    out_cwd_w.clear();
+    if (cwd_utf8.empty()) {
+        return true;
+    }
+    out_cwd_w = Utf8ToWide(cwd_utf8);
+    const DWORD attrs = GetFileAttributesW(out_cwd_w.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            out_err = std::format(
+                "Working directory '{}' is not accessible to the isolated seat (Access Denied). Pass it in desktop_seat_ensure(mount_paths=[...]) first.",
+                cwd_utf8);
+        } else {
+            out_err = std::format("Working directory '{}' does not exist (Win32 error {}).", cwd_utf8, err);
+        }
+        return false;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        out_err = std::format("Working directory '{}' is not a directory.", cwd_utf8);
+        return false;
+    }
+    std::wstring probe = out_cwd_w;
+    if (!probe.ends_with(L'\\') && !probe.ends_with(L'/')) {
+        probe.push_back(L'\\');
+    }
+    probe.push_back(L'*');
+    WIN32_FIND_DATAW fd{};
+    HANDLE hfind = FindFirstFileW(probe.c_str(), &fd);
+    if (hfind == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            out_err = std::format(
+                "Directory listing denied on '{}' inside isolated seat. Pass it in desktop_seat_ensure(mount_paths=[...]) first.",
+                cwd_utf8);
+            return false;
+        }
+    } else {
+        FindClose(hfind);
+    }
+    return true;
+}
+
+} // namespace
+
 core::JsonValue SeatWorkerEngine::HandleLaunchApp(
     const core::JsonValue& req,
     FileBackedFrameRing& frame_ring) {
@@ -229,54 +458,22 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
     const std::string cwd_utf8 = req.GetString("cwd");
     const bool isolate_prof = req.GetBool("isolate_profile", true);
 
+    std::wstring cwd_w;
+    std::string cwd_err;
+    if (!ValidateAccessibleWorkingDir(cwd_utf8, cwd_w, cwd_err)) {
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(false)},
+            {"text", core::JsonValue::MakeString(cwd_err)},
+        });
+    }
+
     const std::string lower_in = AsciiLower(exe_utf8);
     if (lower_in.starts_with("http://") || lower_in.starts_with("https://")) {
         raw_args = raw_args.empty() ? exe_utf8 : (exe_utf8 + " " + raw_args);
         exe_utf8 = "msedge.exe";
     }
 
-    // Resolve bare executable names via Windows App Paths registry & standard browser locations
-    if (exe_utf8.find('\\') == std::string::npos && exe_utf8.find('/') == std::string::npos) {
-        std::wstring cand = Utf8ToWide(exe_utf8);
-        if (!AsciiLower(exe_utf8).ends_with(".exe")) {
-            cand += L".exe";
-        }
-        const std::wstring subkey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + cand;
-        wchar_t reg_buf[MAX_PATH * 2]{};
-        DWORD cb = sizeof(reg_buf);
-        std::error_code ec;
-        if ((RegGetValueW(HKEY_LOCAL_MACHINE, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, reg_buf, &cb) == ERROR_SUCCESS ||
-             (cb = sizeof(reg_buf), RegGetValueW(HKEY_CURRENT_USER, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, reg_buf, &cb) == ERROR_SUCCESS)) &&
-            reg_buf[0] != L'\0' && std::filesystem::exists(reg_buf, ec)) {
-            exe_utf8 = WideToUtf8(reg_buf);
-        } else {
-            const std::string lc = WideToUtf8(cand);
-            const std::string lc_low = AsciiLower(lc);
-            if (lc_low == "msedge.exe") {
-                static constexpr const wchar_t* kEdgePaths[] = {
-                    L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-                    L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-                };
-                for (const wchar_t* p : kEdgePaths) {
-                    if (std::filesystem::exists(p, ec)) {
-                        exe_utf8 = WideToUtf8(p);
-                        break;
-                    }
-                }
-            } else if (lc_low == "chrome.exe") {
-                static constexpr const wchar_t* kChromePaths[] = {
-                    L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-                    L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-                };
-                for (const wchar_t* p : kChromePaths) {
-                    if (std::filesystem::exists(p, ec)) {
-                        exe_utf8 = WideToUtf8(p);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    exe_utf8 = ResolveExecutablePathUtf8(exe_utf8);
 
     std::unordered_set<std::uint64_t> pre_hwnds;
     for (const auto& w : EnumerateSeatWindows({})) {
@@ -289,7 +486,8 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
         profile_dir_utf8_,
         isolate_prof);
 
-    std::wstring cmd_w = std::format(L"\"{}\"", Utf8ToWide(exe_utf8));
+    const std::wstring wexe = Utf8ToWide(exe_utf8);
+    std::wstring cmd_w = std::format(L"\"{}\"", wexe);
     if (!final_args.empty()) {
         cmd_w += L" ";
         cmd_w += Utf8ToWide(final_args);
@@ -297,7 +495,9 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
     std::vector<wchar_t> cmd_mut(cmd_w.begin(), cmd_w.end());
     cmd_mut.push_back(L'\0');
 
-    const std::wstring cwd_w = cwd_utf8.empty() ? std::wstring{} : Utf8ToWide(cwd_utf8);
+    const bool is_console = IsConsoleSubsystemBinary(wexe);
+    const DWORD create_flags = is_console ? CREATE_NEW_CONSOLE : 0U;
+
     STARTUPINFOW si{.cb = sizeof(si)};
     if (host_fallback_mode_) {
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -310,7 +510,7 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
         nullptr,
         nullptr,
         FALSE,
-        0,
+        create_flags,
         nullptr,
         cwd_w.empty() ? nullptr : cwd_w.c_str(),
         &si,
@@ -319,7 +519,6 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
     DWORD new_pid = 0;
     if (!launched) {
         // Fallback to ShellExecuteExW for AppExecutionAliases / UWP / PATH shims (e.g. calc.exe, wt.exe)
-        const std::wstring wexe = Utf8ToWide(exe_utf8);
         const std::wstring wargs = Utf8ToWide(final_args);
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
@@ -343,6 +542,8 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
         });
     }
 
+    bool exited_early = false;
+    DWORD early_exit_code = 0;
     if (pi.hProcess != nullptr) {
         new_pid = GetProcessId(pi.hProcess);
         if (new_pid != 0) {
@@ -352,34 +553,365 @@ core::JsonValue SeatWorkerEngine::HandleLaunchApp(
             (void)AssignProcessToJobObject(job_handle_.get(), pi.hProcess);
         }
         (void)WaitForInputIdle(pi.hProcess, 450);
+        if (WaitForSingleObject(pi.hProcess, 250) == WAIT_OBJECT_0) {
+            exited_early = true;
+            (void)GetExitCodeProcess(pi.hProcess, &early_exit_code);
+        }
         CloseHandle(pi.hProcess);
     }
     if (pi.hThread != nullptr) {
         CloseHandle(pi.hThread);
     }
 
-    // Wait up to 3500ms for the newly launched GUI window to materialize and bring it to front in isolated seat
     HWND found_new_hwnd = nullptr;
-    for (int attempt = 0; attempt < 70 && found_new_hwnd == nullptr; ++attempt) {
-        Sleep(50);
-        const auto cur_wins = EnumerateSeatWindows({});
-        for (const auto& w : cur_wins) {
-            if ((new_pid != 0 && w.pid == new_pid) ||
-                (!host_fallback_mode_ && !pre_hwnds.contains(w.hwnd_id))) {
-                found_new_hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(w.hwnd_id));
-                break;
+    if (!exited_early) {
+        for (int attempt = 0; attempt < 55 && found_new_hwnd == nullptr; ++attempt) {
+            Sleep(50);
+            const auto cur_wins = EnumerateSeatWindows({});
+            for (const auto& w : cur_wins) {
+                if ((new_pid != 0 && w.pid == new_pid) ||
+                    (!host_fallback_mode_ && !pre_hwnds.contains(w.hwnd_id))) {
+                    found_new_hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(w.hwnd_id));
+                    if (w.pid != 0) {
+                        tracked_pids_.insert(w.pid);
+                    }
+                    break;
+                }
             }
         }
-    }
-    if (found_new_hwnd != nullptr && !host_fallback_mode_) {
-        SetForegroundWindow(found_new_hwnd);
-        Sleep(120);
+        if (found_new_hwnd != nullptr && !host_fallback_mode_) {
+            SetForegroundWindow(found_new_hwnd);
+            last_seat_root_hwnd_ = found_new_hwnd;
+            Sleep(100);
+        }
     }
     RefreshPipFrameOnly(frame_ring);
 
+    wchar_t def_cwd_buf[MAX_PATH * 2]{};
+    GetCurrentDirectoryW(static_cast<DWORD>(std::size(def_cwd_buf)), def_cwd_buf);
+    const std::string eff_cwd = cwd_w.empty() ? WideToUtf8(def_cwd_buf) : WideToUtf8(cwd_w);
+    const std::string state_line = exited_early
+        ? std::format("exited_early (exit_code={})", early_exit_code)
+        : "running";
+
+    const std::string report = std::format(
+        "Launched application in isolated seat:\n"
+        "- pid: {}\n"
+        "- state: {}\n"
+        "- resolved_executable: {}\n"
+        "- command_line: {}\n"
+        "- effective_cwd: {}\n"
+        "- console_window: {}\n"
+        "- hwnd: 0x{:X}",
+        new_pid,
+        state_line,
+        exe_utf8,
+        WideToUtf8(cmd_w),
+        eff_cwd,
+        is_console ? "true" : "false",
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(found_new_hwnd)));
+
     return core::JsonValue::MakeObject({
         {"ok", core::JsonValue::MakeBool(true)},
-        {"text", core::JsonValue::MakeString(std::format("Launched '{}' (pid={}).", exe_utf8, new_pid))},
+        {"text", core::JsonValue::MakeString(report)},
+    });
+}
+
+core::JsonValue SeatWorkerEngine::HandleRunCommand(const core::JsonValue& req) {
+    const std::string command_utf8 = req.GetString("command");
+    if (command_utf8.empty()) {
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(false)},
+            {"text", core::JsonValue::MakeString("Missing required 'command' parameter.")},
+        });
+    }
+    const std::string shell_mode = AsciiLower(req.GetString("shell", "powershell"));
+    const std::string cwd_utf8 = req.GetString("cwd");
+    const auto timeout_ms = static_cast<DWORD>(
+        std::clamp<std::int64_t>(req.GetInt("timeout_ms", 30000), 200, 300000));
+
+    std::wstring cwd_w;
+    std::string cwd_err;
+    if (!ValidateAccessibleWorkingDir(cwd_utf8, cwd_w, cwd_err)) {
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(false)},
+            {"text", core::JsonValue::MakeString(cwd_err)},
+        });
+    }
+
+    std::wstring cmd_w;
+    if (shell_mode == "raw") {
+        cmd_w = Utf8ToWide(command_utf8);
+    } else if (shell_mode == "cmd") {
+        const std::string cmd_exe = ResolveExecutablePathUtf8("cmd.exe");
+        cmd_w = std::format(L"\"{}\" /d /s /c \"{}\"", Utf8ToWide(cmd_exe), Utf8ToWide(command_utf8));
+    } else {
+        const std::string ps_exe = ResolveExecutablePathUtf8("powershell.exe");
+        const std::wstring wrapped_ps =
+            L"$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+            Utf8ToWide(command_utf8);
+        std::vector<std::uint8_t> utf16le_bytes(wrapped_ps.size() * sizeof(wchar_t));
+        if (!utf16le_bytes.empty()) {
+            std::memcpy(utf16le_bytes.data(), wrapped_ps.data(), utf16le_bytes.size());
+        }
+        const std::string b64 = core::AgentSeatModel::EncodeBase64(utf16le_bytes);
+        cmd_w = std::format(
+            L"\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
+            Utf8ToWide(ps_exe),
+            Utf8ToWide(b64));
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE out_r = nullptr;
+    HANDLE out_w = nullptr;
+    HANDLE err_r = nullptr;
+    HANDLE err_w = nullptr;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0)) {
+        if (out_r) CloseHandle(out_r);
+        if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r);
+        if (err_w) CloseHandle(err_w);
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(false)},
+            {"text", core::JsonValue::MakeString("Failed to create stdout/stderr capture pipes.")},
+        });
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = CreateFileW(
+        L"NUL",
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+
+    STARTUPINFOW si{.cb = sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : nullptr;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+
+    std::vector<wchar_t> cmd_mut(cmd_w.begin(), cmd_w.end());
+    cmd_mut.push_back(L'\0');
+
+    const auto t0 = std::chrono::steady_clock::now();
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        nullptr,
+        cmd_mut.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        cwd_w.empty() ? nullptr : cwd_w.c_str(),
+        &si,
+        &pi);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+
+    if (!ok) {
+        const DWORD err = GetLastError();
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(false)},
+            {"text", core::JsonValue::MakeString(std::format("CreateProcessW failed (Win32 error {}).", err))},
+        });
+    }
+
+    if (job_handle_) {
+        (void)AssignProcessToJobObject(job_handle_.get(), pi.hProcess);
+    }
+
+    auto drain_pipe = [](HANDLE h, std::string& dst) {
+        char buf[4096];
+        DWORD n = 0;
+        while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            if (dst.size() < 65536U) {
+                dst.append(buf, std::min<std::size_t>(n, 65536U - dst.size()));
+            }
+        }
+        CloseHandle(h);
+    };
+
+    std::string stdout_utf8;
+    std::string stderr_utf8;
+    std::thread t_out(drain_pipe, out_r, std::ref(stdout_utf8));
+    std::thread t_err(drain_pipe, err_r, std::ref(stderr_utf8));
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
+    bool timed_out = false;
+    if (wait_rc == WAIT_TIMEOUT) {
+        timed_out = true;
+        TerminateProcess(pi.hProcess, 124U);
+    }
+
+    DWORD exit_code = 0;
+    (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (t_out.joinable()) t_out.join();
+    if (t_err.joinable()) t_err.join();
+
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    std::string summary = std::format(
+        "Command finished (exit_code={}, elapsed_ms={}{}):\n",
+        exit_code,
+        elapsed_ms,
+        timed_out ? ", TIMED_OUT" : "");
+    if (!stdout_utf8.empty()) {
+        summary += "--- stdout ---\n" + stdout_utf8;
+        if (!summary.ends_with('\n')) summary.push_back('\n');
+    }
+    if (!stderr_utf8.empty()) {
+        summary += "--- stderr ---\n" + stderr_utf8;
+        if (!summary.ends_with('\n')) summary.push_back('\n');
+    }
+    return core::JsonValue::MakeObject({
+        {"ok", core::JsonValue::MakeBool(!timed_out && exit_code == 0)},
+        {"text", core::JsonValue::MakeString(summary)},
+    });
+}
+
+core::JsonValue SeatWorkerEngine::HandleManageProcess(const core::JsonValue& req) {
+    const std::string action = AsciiLower(req.GetString("action", "list"));
+    const auto target_pid = static_cast<DWORD>(std::max<std::int64_t>(0, req.GetInt("pid", 0)));
+    const std::string name_filter = AsciiLower(req.GetString("process_name"));
+
+    DWORD my_sess = 0;
+    const DWORD my_pid = GetCurrentProcessId();
+    ProcessIdToSessionId(my_pid, &my_sess);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(false)},
+            {"text", core::JsonValue::MakeString("CreateToolhelp32Snapshot failed.")},
+        });
+    }
+
+    struct ProcNode {
+        DWORD pid{0};
+        DWORD ppid{0};
+        std::string name;
+    };
+    std::vector<ProcNode> session_procs;
+    PROCESSENTRY32W pe{.dwSize = sizeof(pe)};
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            DWORD psess = 0;
+            if (pe.th32ProcessID == 0 || pe.th32ProcessID == my_pid) continue;
+            if (!ProcessIdToSessionId(pe.th32ProcessID, &psess) || psess != my_sess) continue;
+            if (host_fallback_mode_ && !tracked_pids_.contains(pe.th32ProcessID)) continue;
+
+            const std::string pname = WideToUtf8(pe.szExeFile);
+            const std::string plow = AsciiLower(pname);
+            if (plow == "csrss.exe" || plow == "winlogon.exe" || plow == "dwm.exe" ||
+                plow == "fontdrvhost.exe" || plow == "sihost.exe" || plow == "svchost.exe" ||
+                plow == "taskhostw.exe" || plow == "ctfmon.exe" || plow == "rdpclip.exe") {
+                continue;
+            }
+            session_procs.push_back({pe.th32ProcessID, pe.th32ParentProcessID, pname});
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    if (action == "list") {
+        std::unordered_map<DWORD, std::string> win_titles;
+        for (const auto& w : EnumerateSeatWindows({})) {
+            if (!w.title_utf8.empty() && !win_titles.contains(w.pid)) {
+                win_titles.emplace(w.pid, w.title_utf8);
+            }
+        }
+
+        std::string out = std::format("Session {} active user processes:\n", my_sess);
+        int shown = 0;
+        for (const auto& p : session_procs) {
+            if (!name_filter.empty() && AsciiLower(p.name).find(name_filter) == std::string::npos) {
+                continue;
+            }
+            std::size_t rss_mib = 0;
+            if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, p.pid); hp != nullptr) {
+                PROCESS_MEMORY_COUNTERS pmc{.cb = sizeof(pmc)};
+                if (GetProcessMemoryInfo(hp, &pmc, sizeof(pmc))) {
+                    rss_mib = pmc.WorkingSetSize / (1024U * 1024U);
+                }
+                CloseHandle(hp);
+            }
+            const auto tit_it = win_titles.find(p.pid);
+            const std::string title_note = (tit_it != win_titles.end()) ? std::format(" title=\"{}\"", tit_it->second) : "";
+            out += std::format("- pid={} ppid={} name={} rss={}MiB{}\n", p.pid, p.ppid, p.name, rss_mib, title_note);
+            ++shown;
+        }
+        if (shown == 0) {
+            out += "(none)\n";
+        }
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(true)},
+            {"text", core::JsonValue::MakeString(out)},
+        });
+    }
+
+    if (action == "kill") {
+        if (target_pid == 0 && name_filter.empty()) {
+            return core::JsonValue::MakeObject({
+                {"ok", core::JsonValue::MakeBool(false)},
+                {"text", core::JsonValue::MakeString("Specify 'pid' or 'process_name' when action is 'kill'.")},
+            });
+        }
+
+        std::unordered_set<DWORD> to_stop;
+        for (const auto& p : session_procs) {
+            if ((target_pid != 0 && p.pid == target_pid) ||
+                (!name_filter.empty() && AsciiLower(p.name) == name_filter)) {
+                to_stop.insert(p.pid);
+            }
+        }
+        // Expand to include child processes in the same isolated session
+        bool added = true;
+        while (added) {
+            added = false;
+            for (const auto& p : session_procs) {
+                if (!to_stop.contains(p.pid) && to_stop.contains(p.ppid)) {
+                    to_stop.insert(p.pid);
+                    added = true;
+                }
+            }
+        }
+
+        int stopped_count = 0;
+        for (DWORD pid : to_stop) {
+            if (HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid); hp != nullptr) {
+                if (TerminateProcess(hp, 1U)) {
+                    (void)WaitForSingleObject(hp, 400);
+                    ++stopped_count;
+                }
+                CloseHandle(hp);
+            }
+            tracked_pids_.erase(pid);
+        }
+
+        return core::JsonValue::MakeObject({
+            {"ok", core::JsonValue::MakeBool(stopped_count > 0)},
+            {"text", core::JsonValue::MakeString(std::format("Stopped {} process(es) in session {}.", stopped_count, my_sess))},
+        });
+    }
+
+    return core::JsonValue::MakeObject({
+        {"ok", core::JsonValue::MakeBool(false)},
+        {"text", core::JsonValue::MakeString("Unsupported manage_process action: " + action)},
     });
 }
 
@@ -1066,19 +1598,14 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
             HGDIOBJ old_wb = SelectObject(win_dc, win_bmp);
             const auto* wpx = static_cast<const std::uint32_t*>(win_bits);
 
-            const int in_x = std::min(24, ww / 4);
-            const int in_y = std::min(48, wh / 3);
-            const int in_w = std::max(8, ww - in_x * 2);
-            const int in_h = std::max(8, wh - in_y - in_x);
-
             bool got_valid = false;
             if (PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT) &&
-                HasNonBlackRegion(wpx, ww, wh, in_x, in_y, in_w, in_h)) {
+                HasNonBlackRegion(wpx, ww, wh, 0, 0, ww, wh)) {
                 got_valid = true;
             } else {
                 std::memset(win_bits, 0, static_cast<std::size_t>(ww) * wh * 4U);
                 if (PrintWindow(hwnd, win_dc, 0) &&
-                    HasNonBlackRegion(wpx, ww, wh, in_x, in_y, in_w, in_h)) {
+                    HasNonBlackRegion(wpx, ww, wh, 0, 0, ww, wh)) {
                     got_valid = true;
                 }
             }
@@ -1108,6 +1635,117 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
                         scr_h,
                         doc_rc)) {
                     active_cdp_doc_rect_ = doc_rc;
+                    captured = true;
+                }
+            }
+            if (!captured && ext_frame_view_ != nullptr) {
+                auto* ext_hdr = reinterpret_cast<core::AgentExternalFrameHeader*>(ext_frame_view_);
+                const std::uint64_t next_req = ext_hdr->request_seq + 1ULL;
+                ext_hdr->request_seq = next_req;
+                MemoryBarrier();
+                for (int wait_i = 0; wait_i < 16 && ext_hdr->captured_seq != next_req; ++wait_i) {
+                    Sleep(5);
+                }
+                if (ext_hdr->captured_seq == next_req &&
+                    ext_hdr->width >= 8U && ext_hdr->width <= core::kAgentMaxFrameWidth &&
+                    ext_hdr->height >= 8U && ext_hdr->height <= core::kAgentMaxFrameHeight) {
+                    const int gw = static_cast<int>(ext_hdr->width);
+                    const int gh = static_cast<int>(ext_hdr->height);
+                    const auto* gl_px = reinterpret_cast<const std::uint32_t*>(
+                        ext_frame_view_ + sizeof(core::AgentExternalFrameHeader));
+
+                    RECT crc{};
+                    POINT cpt{0, 0};
+                    GetClientRect(hwnd, &crc);
+                    ClientToScreen(hwnd, &cpt);
+
+                    if (windows.size() == 1U && !annotate_som) {
+                        // Single focused OpenGL game/app window: deliver native full-bleed 1:1 game framebuffer!
+                        active_cdp_doc_rect_ = {cpt.x, cpt.y, cpt.x + gw, cpt.y + gh};
+                        if (frame_ring.IsOpen()) {
+                            frame_ring.WriteFrameBgra(
+                                gl_px,
+                                static_cast<std::uint32_t>(gw),
+                                static_cast<std::uint32_t>(gh),
+                                static_cast<std::uint32_t>(gw * 4),
+                                core::AgentSeatState::AgentActive,
+                                "Active");
+                        }
+                        if (encode_jpeg && wic_) {
+                            ComPtr<IWICBitmap> wic_bmp;
+                            if (SUCCEEDED(wic_->CreateBitmapFromMemory(
+                                    static_cast<UINT>(gw),
+                                    static_cast<UINT>(gh),
+                                    GUID_WICPixelFormat32bppBGRA,
+                                    static_cast<UINT>(gw * 4),
+                                    static_cast<UINT>(gw * gh * 4),
+                                    const_cast<BYTE*>(reinterpret_cast<const BYTE*>(gl_px)),
+                                    &wic_bmp)) &&
+                                wic_bmp) {
+                                ComPtr<IStream> mem_stream;
+                                if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) && mem_stream) {
+                                    ComPtr<IWICBitmapEncoder> encoder;
+                                    if (SUCCEEDED(wic_->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
+                                        SUCCEEDED(encoder->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) {
+                                        ComPtr<IWICBitmapFrameEncode> frame;
+                                        ComPtr<IPropertyBag2> props;
+                                        if (SUCCEEDED(encoder->CreateNewFrame(&frame, &props)) && frame) {
+                                            if (props) {
+                                                PROPBAG2 opt{};
+                                                wchar_t qname[] = L"ImageQuality";
+                                                opt.pstrName = qname;
+                                                VARIANT var{};
+                                                var.vt = VT_R4;
+                                                var.fltVal = 0.82f;
+                                                (void)props->Write(1, &opt, &var);
+                                            }
+                                            if (SUCCEEDED(frame->Initialize(props.Get()))) {
+                                                (void)frame->SetSize(static_cast<UINT>(gw), static_cast<UINT>(gh));
+                                                WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+                                                (void)frame->SetPixelFormat(&fmt);
+                                                (void)frame->WriteSource(wic_bmp.Get(), nullptr);
+                                                if (SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit())) {
+                                                    STATSTG stg{};
+                                                    if (SUCCEEDED(mem_stream->Stat(&stg, STATFLAG_NONAME)) &&
+                                                        stg.cbSize.QuadPart > 0) {
+                                                        const auto sz = static_cast<std::size_t>(stg.cbSize.QuadPart);
+                                                        std::vector<std::uint8_t> jpg_bytes(sz);
+                                                        const LARGE_INTEGER zero{};
+                                                        (void)mem_stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+                                                        ULONG cb_read = 0;
+                                                        if (SUCCEEDED(mem_stream->Read(
+                                                                jpg_bytes.data(), static_cast<ULONG>(sz), &cb_read)) &&
+                                                            cb_read > 0) {
+                                                            jpg_bytes.resize(cb_read);
+                                                            out_jpeg_base64 = core::AgentSeatModel::EncodeBase64(jpg_bytes);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        SelectObject(mem_dc, old_bmp);
+                        DeleteObject(dib);
+                        DeleteDC(mem_dc);
+                        ReleaseDC(nullptr, screen_dc);
+                        return true;
+                    }
+
+                    // Multi-window desktop view: composite OpenGL client framebuffer into window client rect
+                    for (int row = 0; row < gh; ++row) {
+                        const int dy = cpt.y + row;
+                        if (dy < 0 || dy >= scr_h) continue;
+                        const std::uint32_t* srow = gl_px + static_cast<std::size_t>(row) * gw;
+                        std::uint32_t* drow = screen_px + static_cast<std::size_t>(dy) * scr_w;
+                        for (int col = 0; col < gw; ++col) {
+                            const int dx = cpt.x + col;
+                            if (dx < 0 || dx >= scr_w) continue;
+                            drow[dx] = srow[col] | 0xFF000000U;
+                        }
+                    }
                 }
             }
         }
@@ -1406,11 +2044,71 @@ void SeatWorkerEngine::DispatchClientMousePoint(
 
     HWND root = nullptr;
     HWND leaf = ResolveTargetLeafWindow(screen_x, screen_y, root);
+    if (!host_fallback_mode_) {
+        if (root != nullptr) {
+            const DWORD fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+            const DWORD cur_tid = GetCurrentThreadId();
+            if (fg_tid != 0 && fg_tid != cur_tid) {
+                AttachThreadInput(cur_tid, fg_tid, TRUE);
+                SetForegroundWindow(root);
+                AttachThreadInput(cur_tid, fg_tid, FALSE);
+            } else {
+                SetForegroundWindow(root);
+            }
+            last_seat_root_hwnd_ = root;
+        }
+
+        const int scr_w = std::max(2, GetSystemMetrics(SM_CXSCREEN));
+        const int scr_h = std::max(2, GetSystemMetrics(SM_CYSCREEN));
+        if (screen_x >= 0 && screen_x < scr_w && screen_y >= 0 && screen_y < scr_h) {
+            const LONG abs_x = static_cast<LONG>((static_cast<std::int64_t>(screen_x) * 65535LL) / (scr_w - 1));
+            const LONG abs_y = static_cast<LONG>((static_cast<std::int64_t>(screen_y) * 65535LL) / (scr_h - 1));
+
+            auto send_mouse = [&](DWORD flags, DWORD mouse_data = 0) {
+                INPUT in{};
+                in.type = INPUT_MOUSE;
+                in.mi.dx = abs_x;
+                in.mi.dy = abs_y;
+                in.mi.mouseData = mouse_data;
+                in.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE;
+                SendInput(1, &in, sizeof(INPUT));
+            };
+
+            send_mouse(MOUSEEVENTF_MOVE);
+            if (mouse_op == "move") {
+                return;
+            }
+            if (mouse_op == "wheel") {
+                send_mouse(MOUSEEVENTF_WHEEL, static_cast<DWORD>(static_cast<short>(wheel_delta)));
+                return;
+            }
+            if (mouse_op == "right_click") {
+                send_mouse(MOUSEEVENTF_RIGHTDOWN);
+                Sleep(18);
+                send_mouse(MOUSEEVENTF_RIGHTUP);
+                return;
+            }
+            send_mouse(MOUSEEVENTF_LEFTDOWN);
+            Sleep(18);
+            send_mouse(MOUSEEVENTF_LEFTUP);
+            if (mouse_op == "double_click") {
+                Sleep(25);
+                send_mouse(MOUSEEVENTF_LEFTDOWN);
+                Sleep(18);
+                send_mouse(MOUSEEVENTF_LEFTUP);
+            }
+            return;
+        }
+
+        // Keep hardware input timer awake even if coordinates fall in oversized off-desktop client region
+        INPUT wake_in{};
+        wake_in.type = INPUT_MOUSE;
+        wake_in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInput(1, &wake_in, sizeof(INPUT));
+    }
+
     if (leaf == nullptr) {
         return;
-    }
-    if (!host_fallback_mode_ && root != nullptr) {
-        SetForegroundWindow(root);
     }
     last_seat_root_hwnd_ = root;
 
@@ -1454,11 +2152,36 @@ void SeatWorkerEngine::DispatchClientDrag(
     FileBackedFrameRing& frame_ring) noexcept {
     HWND root = nullptr;
     HWND leaf = ResolveTargetLeafWindow(start_x, start_y, root);
-    if (leaf == nullptr) return;
-    if (!host_fallback_mode_ && root != nullptr) {
-        SetForegroundWindow(root);
+    if (!host_fallback_mode_) {
+        if (root != nullptr) SetForegroundWindow(root);
+        const int scr_w = std::max(2, GetSystemMetrics(SM_CXSCREEN));
+        const int scr_h = std::max(2, GetSystemMetrics(SM_CYSCREEN));
+        if (start_x >= 0 && start_x < scr_w && start_y >= 0 && start_y < scr_h &&
+            end_x >= 0 && end_x < scr_w && end_y >= 0 && end_y < scr_h) {
+            auto send_abs = [&](int x, int y, DWORD flags) {
+                INPUT in{};
+                in.type = INPUT_MOUSE;
+                in.mi.dx = static_cast<LONG>((static_cast<std::int64_t>(x) * 65535LL) / (scr_w - 1));
+                in.mi.dy = static_cast<LONG>((static_cast<std::int64_t>(y) * 65535LL) / (scr_h - 1));
+                in.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE;
+                SendInput(1, &in, sizeof(INPUT));
+            };
+            send_abs(start_x, start_y, MOUSEEVENTF_MOVE);
+            send_abs(start_x, start_y, MOUSEEVENTF_LEFTDOWN);
+            constexpr int kSteps = 8;
+            for (int i = 1; i <= kSteps; ++i) {
+                const int ix = start_x + ((end_x - start_x) * i) / kSteps;
+                const int iy = start_y + ((end_y - start_y) * i) / kSteps;
+                send_abs(ix, iy, MOUSEEVENTF_MOVE);
+                Sleep(12);
+            }
+            send_abs(end_x, end_y, MOUSEEVENTF_LEFTUP);
+            frame_ring.WriteActionMarker(end_x, end_y);
+            return;
+        }
     }
 
+    if (leaf == nullptr) return;
     POINT p0{start_x, start_y};
     ScreenToClient(leaf, &p0);
     PostMessageW(leaf, WM_MOUSEMOVE, 0, MAKELPARAM(p0.x, p0.y));
@@ -1486,8 +2209,55 @@ void SeatWorkerEngine::DispatchTextTyping(std::string_view text_utf8) noexcept {
 
     HWND root = FindActiveSeatRootWindow();
     if (!host_fallback_mode_) {
-        if (root != nullptr) SetForegroundWindow(root);
+        bool is_console_wnd = false;
+        if (root != nullptr) {
+            const DWORD fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+            const DWORD cur_tid = GetCurrentThreadId();
+            if (fg_tid != 0 && fg_tid != cur_tid) {
+                AttachThreadInput(cur_tid, fg_tid, TRUE);
+                SetForegroundWindow(root);
+                AttachThreadInput(cur_tid, fg_tid, FALSE);
+            } else {
+                SetForegroundWindow(root);
+            }
+            wchar_t cls[64]{};
+            GetClassNameW(root, cls, 64);
+            is_console_wnd = (wcscmp(cls, L"ConsoleWindowClass") == 0);
+        }
         for (wchar_t ch : wtext) {
+            if (is_console_wnd && ch <= 0x7F) {
+                const SHORT vk_res = VkKeyScanW(ch == L'\n' ? L'\r' : ch);
+                if (vk_res != -1) {
+                    const WORD vk = static_cast<WORD>(LOBYTE(vk_res));
+                    const bool shift = (HIBYTE(vk_res) & 1) != 0;
+                    std::vector<INPUT> seq;
+                    if (shift) {
+                        INPUT sd{};
+                        sd.type = INPUT_KEYBOARD;
+                        sd.ki.wVk = VK_SHIFT;
+                        sd.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_SHIFT, MAPVK_VK_TO_VSC));
+                        seq.push_back(sd);
+                    }
+                    INPUT kd{};
+                    kd.type = INPUT_KEYBOARD;
+                    kd.ki.wVk = vk;
+                    kd.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+                    seq.push_back(kd);
+                    INPUT ku = kd;
+                    ku.ki.dwFlags = KEYEVENTF_KEYUP;
+                    seq.push_back(ku);
+                    if (shift) {
+                        INPUT su{};
+                        su.type = INPUT_KEYBOARD;
+                        su.ki.wVk = VK_SHIFT;
+                        su.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_SHIFT, MAPVK_VK_TO_VSC));
+                        su.ki.dwFlags = KEYEVENTF_KEYUP;
+                        seq.push_back(su);
+                    }
+                    SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
+                    continue;
+                }
+            }
             INPUT ki[2]{};
             ki[0].type = INPUT_KEYBOARD;
             ki[0].ki.wScan = ch;

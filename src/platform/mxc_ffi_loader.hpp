@@ -66,16 +66,25 @@ public:
         std::string_view command_line_utf8);
     void StopAndDeprovisionSession(std::string_view sandbox_id) noexcept;
 
-    // Grants or revokes explicit NTFS Modify/ReadExecute permissions for `sid_utf8` on `dir_utf8`.
-    static bool GrantDirectoryAccessToSid(std::string_view dir_utf8, std::string_view sid_utf8, bool allow_write) noexcept;
+    // Grants or revokes explicit NTFS Modify/ReadExecute permissions for `sid_utf8` on `dir_utf8`,
+    // plus non-inheriting ("this folder only") traverse/read-attributes ACEs on strict ancestor folders
+    // so Java NIO `Path.toRealPath()`, `WatchService`, Node `realpath`, and Rust `canonicalize` succeed.
+    static bool GrantDirectoryAccessToSid(
+        std::string_view dir_utf8,
+        std::string_view sid_utf8,
+        bool allow_write,
+        std::vector<std::string>* out_ancestor_dirs_utf8 = nullptr) noexcept;
+    static bool GrantSingleFolderTraverseToSid(std::string_view dir_utf8, std::string_view sid_utf8) noexcept;
+    static void RevokeSingleFolderAccessForSid(std::string_view dir_utf8, std::string_view sid_utf8) noexcept;
     static void RevokeDirectoryAccessForSid(std::string_view dir_utf8, std::string_view sid_utf8) noexcept;
 
-    // Crash / hard-kill persistence for PeekDeckGuard.exe & startup recovery.
+    // Crash / hard-kill persistence for IsoDeskGuard.exe & startup recovery.
     static void PersistActiveSeatForFailSafe(
         std::string_view sandbox_id,
         std::string_view agent_sid,
         std::string_view exchange_dir_utf8,
-        const std::vector<std::string>& mounted_dirs_utf8) noexcept;
+        const std::vector<std::string>& mounted_dirs_utf8,
+        const std::vector<std::string>& ancestor_dirs_utf8 = {}) noexcept;
     static void ClearPersistedSeatFailSafe() noexcept;
     static void RecoverStaleAgentSeatOnStartup() noexcept;
 

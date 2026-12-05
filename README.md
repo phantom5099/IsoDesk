@@ -14,7 +14,10 @@
   - 画面 `1:1` 满幅贴合、零黑边、零外框线，鼠标移开自动隐藏全部顶栏与按钮，支持按住任意位置拖拽、滚轮无级缩放（`0.72x ~ 1.65x`）及双击放大/还原；
   - **窗口缩放与模型锁解耦**：点击 `放大` 可随时高清查看与交互而不打断模型；点击 **`⏸ 暂停 AI`** 则在底层 Broker 条件变量上真正挂起阻塞后续 MCP 工具请求，待人工操作完毕点击 **`▶ 恢复 AI`** 后无缝放行；当模型主动调用 `desktop_request_human_help`（如遇到登录二维码、2FA）时弹出 **`✓ 完成继续`** 按钮。
 - **支持 `--headless` 纯无头模式**：传入 `--headless` 参数即可完全不启动托盘与小窗进程，仅作为纯后台命令行 MCP 运行。
-- **无头浏览器全彩直采与配置隔离**：自动解析 `msedge.exe` / `chrome.exe`，默认最大化满幅渲染并自动隔离 `--user-data-dir`（不与宿主机浏览器冲突），通过本地回环 `DevToolsActivePort` + `WinHTTP` WebSocket 捕获无头会话中的高清全彩网页画面与完整 DOM UIAutomation 语义树。
+- **无头浏览器与 OpenGL 3D 游戏全彩直采**：
+  - 浏览器：自动解析 `msedge.exe` / `chrome.exe`，默认最大化满幅渲染并自动隔离 `--user-data-dir`（不与宿主机浏览器冲突），通过本地回环 `DevToolsActivePort` + `WinHTTP` WebSocket 捕获高清全彩网页与 DOM UIAutomation 语义树；
+  - OpenGL / LWJGL（Minecraft 等）：自动将隔离会话虚拟桌面切换至 `1920×1080`，并通过按需零损耗（平时 `< 5 ns`）的 `isodesk-lwjgl-tap.jar`（Java 25 `java.lang.classfile` 织入 `GLFW.glfwSwapBuffers`）及 `include/isodesk_gl_present.hpp` 回传完整全彩硬件加速游戏帧。
+- **挂载目录 `Path.toRealPath()` 与文件监听全兼容**：挂载宿主机子目录时，自动通过 `SetKernelObjectSecurity`（`O(1)` 单节点写入，保护 `SE_DACL_PROTECTED`）为祖先目录授予不向下继承的最小属性遍历权限，完美支持 Java NIO `Path.toRealPath()`、`WatchService`、Node `realpath` 与 Rust `canonicalize`，并在释放会话或异常退出时精准回收。
 
 ---
 
@@ -66,14 +69,16 @@ codex mcp add isodesk -- "C:\path\to\IsoDesk\build\release\IsoDeskMcp.exe" --hea
 
 ---
 
-## MCP 工具列表（7 个）
+## MCP 工具列表（9 个）
 
 | 工具名 | 说明 |
 | :--- | :--- |
-| `desktop_seat_ensure` | 启动或复用隔离桌面工位（支持 `mount_paths` 按需向隔离会话临时账户授予指定目录读写 ACL） |
-| `desktop_seat_release` | 停止并彻底销毁当前隔离桌面会话、清理临时账户与挂载目录权限 |
-| `desktop_launch_app` | 在隔离桌面内启动 GUI 程序或浏览器（自动为 Edge/Chrome/VS Code 注入独立 `--user-data-dir`） |
-| `desktop_observe` | 获取隔离桌面当前窗口列表、剪枝后的可交互 UIAutomation 元素（带 `[#id]` 锚点）及可选 Set-of-Marks 截图 |
+| `desktop_seat_ensure` | 启动或复用隔离桌面工位（默认切换至 `1920×1080`，支持 `resolution` 与 `mount_paths` 授权及祖先链非继承遍历兼容） |
+| `desktop_seat_release` | 停止并彻底销毁当前隔离桌面会话、终止所有子进程并回收临时目录与祖先链权限 |
+| `desktop_launch_app` | 在隔离桌面内启动 GUI 程序、游戏、浏览器或独立控制台窗口，校验 `cwd` 权限并返回解析后的路径、完整命令行、PID 与 HWND |
+| `desktop_run_command` | 在隔离桌面会话内同步执行 PowerShell / CMD / 原生命令并捕获 `stdout`、`stderr`、`exit_code` 与耗时 |
+| `desktop_manage_process` | 列举当前隔离会话内的活动进程（含内存与窗口标题），或按 `pid` / `process_name` 终止单个残留子进程树而无需销毁会话 |
+| `desktop_observe` | 获取隔离桌面当前窗口列表、可交互 UIAutomation 元素（带 `[#id]` 锚点）及高清全彩截图（支持浏览器 CDP 与 OpenGL/LWJGL 帧缓冲直采） |
 | `desktop_act_element` | 按 `[#id]` 锚点直接对目标控件执行 `click` / `set_value` / `toggle` / `scroll_down` 等零漂移语义操作 |
-| `desktop_input` | 在隔离桌面内执行像素坐标点击、拖拽、滚轮、Unicode 文本输入与快捷键组合（绝不移动宿主机物理鼠标） |
-| `desktop_request_human_help` | 弹出高清交互接管窗请求人类协助（如扫码登录、验证码确认），人类点击完成后自动恢复并返回最新桌面快照 |
+| `desktop_input` | 在隔离桌面内注入原生内核硬件队列键鼠事件（更新游戏防空闲 `AFK` 计时器且兼容传统控制台输入，绝不触碰宿主机物理鼠标） |
+| `desktop_request_human_help` | 弹出无边框交互小窗请求人类协助（如扫码登录、验证码确认），人类点击完成后自动恢复并返回最新桌面快照 |

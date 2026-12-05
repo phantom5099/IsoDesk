@@ -51,4 +51,36 @@ struct alignas(64) AgentFrameRingHeader {
 inline constexpr std::size_t kAgentFrameRingTotalBytes =
     sizeof(AgentFrameRingHeader) + static_cast<std::size_t>(kAgentFrameSlotBytes) * 2U;
 
+inline constexpr std::uint32_t kExternalFrameMagic = 0x49444546U; // "IDEF"
+
+// Demand-driven shared memory slot (`gl_frame.bin`) written by OpenGL / LWJGL presenters inside the seat.
+// Byte layout is fixed and little-endian so both C++ and Java `MappedByteBuffer` read/write identical offsets:
+//   [0..3]   magic (0x49444546)
+//   [4..7]   version (1)
+//   [8..15]  request_seq (incremented by IsoDeskWorker when a frame is needed)
+//   [16..23] captured_seq (set to request_seq by presenter after writing BGRA pixels at offset 64)
+//   [24..27] pid
+//   [28..31] width
+//   [32..35] height
+//   [36..39] stride_bytes
+//   [40..47] hwnd_id
+//   [48..63] reserved
+//   [64..]   top-down BGRA8 pixels (up to 1920 * 1080 * 4 bytes)
+struct alignas(64) AgentExternalFrameHeader {
+    std::uint32_t magic{kExternalFrameMagic};
+    std::uint32_t version{1U};
+    volatile std::uint64_t request_seq{0};
+    volatile std::uint64_t captured_seq{0};
+    std::uint32_t pid{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t stride_bytes{0};
+    std::uint64_t hwnd_id{0};
+    std::uint8_t reserved[16]{};
+};
+static_assert(sizeof(AgentExternalFrameHeader) == 64, "AgentExternalFrameHeader must be 64 bytes");
+
+inline constexpr std::size_t kExternalFrameTotalBytes =
+    sizeof(AgentExternalFrameHeader) + static_cast<std::size_t>(kAgentFrameSlotBytes);
+
 } // namespace peek::core

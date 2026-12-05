@@ -61,7 +61,8 @@ private:
 
     [[nodiscard]] core::Status EnsureSeatLocked(
         std::string_view preferred_backend,
-        const std::vector<std::string>& mount_paths);
+        const std::vector<std::string>& mount_paths,
+        std::string_view resolution = {});
     void TeardownSeatLocked() noexcept;
     [[nodiscard]] core::Result<core::JsonValue> CallWorkerRpcLocked(const core::JsonValue& req);
 
@@ -83,6 +84,7 @@ private:
     FileBackedFrameRing frame_ring_;
     std::string exchange_dir_utf8_;
     std::vector<std::string> granted_mount_dirs_;
+    std::vector<std::string> granted_ancestor_dirs_;
     bool seat_live_{false};
 
     mutable std::mutex human_mutex_;

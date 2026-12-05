@@ -7,6 +7,7 @@ option(PEEK_ENABLE_ASAN "Enable MSVC AddressSanitizer" OFF)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
 include(FetchMxcRuntime)
+include(BuildLwjglTapJar)
 
 # ==============================================================================
 # Layer 1: iso_core (Pure C++23 — ZERO Win32 / DirectX headers)
