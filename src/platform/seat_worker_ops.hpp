@@ -10,6 +10,7 @@
 #include <wincodec.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -19,7 +20,7 @@ namespace peek::platform {
 
 class SeatWorkerEngine {
 public:
-    SeatWorkerEngine() = default;
+    SeatWorkerEngine();
     ~SeatWorkerEngine();
 
     SeatWorkerEngine(const SeatWorkerEngine&) = delete;
@@ -93,6 +94,13 @@ private:
     mutable std::unordered_set<DWORD> tracked_pids_;
     HWND last_seat_root_hwnd_{nullptr};
     RECT active_cdp_doc_rect_{0, 0, 0, 0};
+    int wgc_fail_streak_{0};
+    std::vector<std::uint32_t> last_valid_frame_bgra_;
+    int last_valid_w_{0};
+    int last_valid_h_{0};
+
+    struct CdpPersistentClient;
+    std::unique_ptr<CdpPersistentClient> cdp_client_;
 
     ComPtr<IUIAutomation> uia_;
     ComPtr<IWICImagingFactory> wic_;

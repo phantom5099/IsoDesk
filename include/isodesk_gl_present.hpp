@@ -55,8 +55,9 @@ inline void PresentGlBackbuffer(HDC hdc) noexcept {
         return;
     }
     const auto* req_p = reinterpret_cast<volatile const std::uint64_t*>(s_map.base + 8);
+    const auto* cap_p = reinterpret_cast<volatile const std::uint64_t*>(s_map.base + 16);
     const std::uint64_t req = *req_p;
-    if (req == 0 || req == s_map.last_seq) {
+    if (req == 0 || req == *cap_p || req == s_map.last_seq) {
         return;
     }
     s_map.last_seq = req;

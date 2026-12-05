@@ -46,6 +46,14 @@ private:
     int (*try_wait_fn_)(void*, std::int32_t*, std::int32_t*, std::int32_t*){nullptr};
 };
 
+struct ExternalSeatMirrorInfo {
+    std::uint32_t owner_pid{0};
+    std::uint32_t session_id{0};
+    std::string sandbox_id;
+    std::string agent_sid;
+    std::string exchange_dir_utf8;
+};
+
 class MxcFfiRuntime {
 public:
     MxcFfiRuntime() = default;
@@ -78,15 +86,17 @@ public:
     static void RevokeSingleFolderAccessForSid(std::string_view dir_utf8, std::string_view sid_utf8) noexcept;
     static void RevokeDirectoryAccessForSid(std::string_view dir_utf8, std::string_view sid_utf8) noexcept;
 
-    // Crash / hard-kill persistence for IsoDeskGuard.exe & startup recovery.
+    // Crash / hard-kill persistence for IsoDeskGuard.exe, startup recovery & cross-process PiP mirroring.
     static void PersistActiveSeatForFailSafe(
         std::string_view sandbox_id,
         std::string_view agent_sid,
         std::string_view exchange_dir_utf8,
         const std::vector<std::string>& mounted_dirs_utf8,
-        const std::vector<std::string>& ancestor_dirs_utf8 = {}) noexcept;
+        const std::vector<std::string>& ancestor_dirs_utf8 = {},
+        std::uint32_t session_id = 0) noexcept;
     static void ClearPersistedSeatFailSafe() noexcept;
     static void RecoverStaleAgentSeatOnStartup() noexcept;
+    [[nodiscard]] static bool QueryLiveExternalSeat(ExternalSeatMirrorInfo& out_info) noexcept;
 
 private:
     HMODULE dll_{nullptr};

@@ -50,6 +50,7 @@ public:
     void ForwardHumanInputAsync(const core::JsonValue& input_cmd);
     void RequestImmediateFrameRefreshAsync();
     void ReleaseSeatAsync();
+    void PollExternalSeatMirror() noexcept;
 
     // Crash / exit fail-safe
     static void ShutdownGlobalFailSafe() noexcept;
@@ -86,6 +87,8 @@ private:
     std::vector<std::string> granted_mount_dirs_;
     std::vector<std::string> granted_ancestor_dirs_;
     bool seat_live_{false};
+    bool mirror_mode_{false};
+    std::uint32_t mirror_owner_pid_{0};
 
     mutable std::mutex human_mutex_;
     std::condition_variable human_cv_;

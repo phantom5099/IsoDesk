@@ -27,6 +27,7 @@ constexpr const wchar_t* kHostWndClass = L"IsoDeskTrayHostHiddenWnd";
 constexpr UINT kWmTrayCallback = WM_APP + 10;
 constexpr UINT kWmAgentSeatUpdated = WM_APP + 11;
 constexpr UINT kTrayIconId = 1;
+constexpr UINT_PTR kTimerMirrorWatch = 88;
 
 constexpr UINT_PTR kCmdTogglePip = 1001;
 constexpr UINT_PTR kCmdExpandTakeover = 1002;
@@ -97,10 +98,6 @@ public:
 
     bool Initialize(HINSTANCE instance) {
         instance_ = instance;
-        if (auto st = gfx_.Initialize(); !st) {
-            peek::core::LogError("GraphicsDevice init failed: " + st.error().Format());
-            return false;
-        }
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -123,15 +120,30 @@ public:
             return false;
         }
 
+        // Start Named Pipe MCP Broker IMMEDIATELY (< 1 ms) before GPU/WinRT initialization
+        // so auto-launched IsoDeskMcp clients never race or time out!
+        if (!broker_.StartServer(hwnd_, kWmAgentSeatUpdated)) {
+            return false;
+        }
+
+        if (auto st = gfx_.Initialize(); !st) {
+            peek::core::LogError("GraphicsDevice init failed: " + st.error().Format());
+            return false;
+        }
+
         taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
         if (auto st = pip_.Create(instance_, gfx_, broker_); !st) {
             peek::core::LogError("AgentPipCard init failed: " + st.error().Format());
             return false;
         }
+        pip_ready_ = true;
 
         AddOrUpdateTrayIcon();
-        return broker_.StartServer(hwnd_, kWmAgentSeatUpdated);
+        SetTimer(hwnd_, kTimerMirrorWatch, 450, nullptr);
+        broker_.PollExternalSeatMirror();
+        pip_.OnBrokerStateUpdated();
+        return true;
     }
 
     bool IsAnimating() const noexcept { return pip_.IsAnimating(); }
@@ -159,8 +171,16 @@ private:
         }
 
         switch (msg) {
+            case WM_TIMER:
+                if (wp == kTimerMirrorWatch) {
+                    broker_.PollExternalSeatMirror();
+                }
+                return 0;
+
             case kWmAgentSeatUpdated:
-                pip_.OnBrokerStateUpdated();
+                if (pip_ready_) {
+                    pip_.OnBrokerStateUpdated();
+                }
                 AddOrUpdateTrayIcon();
                 return 0;
 
@@ -295,6 +315,7 @@ private:
     HWND hwnd_{nullptr};
     UINT taskbar_created_msg_{0};
     bool tray_added_{false};
+    bool pip_ready_{false};
 
     peek::render::GraphicsDevice gfx_;
     peek::platform::AgentSeatBroker broker_;

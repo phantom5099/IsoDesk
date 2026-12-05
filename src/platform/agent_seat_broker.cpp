@@ -157,14 +157,22 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
     std::string_view preferred_backend,
     const std::vector<std::string>& mount_paths,
     std::string_view resolution) {
-    auto persist_all_grants = [&]() {
+    auto persist_all_grants = [&](std::uint32_t sess_id) {
         MxcFfiRuntime::PersistActiveSeatForFailSafe(
             prov_info_.sandbox_id,
             prov_info_.agent_user_sid,
             exchange_dir_utf8_,
             granted_mount_dirs_,
-            granted_ancestor_dirs_);
+            granted_ancestor_dirs_,
+            sess_id);
     };
+
+    if (mirror_mode_) {
+        frame_ring_.Close();
+        mirror_mode_ = false;
+        mirror_owner_pid_ = 0;
+        exchange_dir_utf8_.clear();
+    }
 
     if (seat_live_ && worker_pipe_) {
         // Grant any newly requested mount_paths dynamically (including non-inheriting ancestor traverse ACEs)
@@ -178,7 +186,7 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
                     }
                 }
             }
-            persist_all_grants();
+            persist_all_grants(GetStatusSnapshot().session_id);
         }
         if (!resolution.empty()) {
             (void)CallWorkerRpcLocked(core::JsonValue::MakeObject({
@@ -265,15 +273,16 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
         }
         prov_info_ = std::move(*prov_res);
 
-        // Grant dynamically created Agent SID access to exchange_dir and explicit mount_paths
+        // Grant dynamically created Agent SID access to exchange_dir, frame_ring.bin, and explicit mount_paths
         (void)MxcFfiRuntime::GrantDirectoryAccessToSid(exchange_dir_utf8_, prov_info_.agent_user_sid, true);
+        (void)MxcFfiRuntime::GrantDirectoryAccessToSid(WideToUtf8(ring_path.wstring()), prov_info_.agent_user_sid, true);
         for (const auto& mp : mount_paths) {
             if (MxcFfiRuntime::GrantDirectoryAccessToSid(
                     mp, prov_info_.agent_user_sid, true, &granted_ancestor_dirs_)) {
                 granted_mount_dirs_.push_back(mp);
             }
         }
-        persist_all_grants();
+        persist_all_grants(0);
 
         UniqueHandle srv_pipe = AgentIpc::CreateSecurePipeServer(
             worker_pipe_name,
@@ -357,6 +366,7 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
             status_.agent_user_utf8 = prov_info_.agent_user_name;
             status_.last_tool_utf8 = "隔离工位已就绪";
         }
+        persist_all_grants(worker_session_id);
         NotifyUi();
         return {};
     }
@@ -436,11 +446,25 @@ core::Status AgentSeatBroker::EnsureSeatLocked(
         status_.agent_user_utf8 = "host-window";
         status_.last_tool_utf8 = "同会话窗口工位已就绪";
     }
+    persist_all_grants(cur_sess);
     NotifyUi();
     return {};
 }
 
 void AgentSeatBroker::TeardownSeatLocked() noexcept {
+    if (mirror_mode_) {
+        frame_ring_.Close();
+        mirror_mode_ = false;
+        mirror_owner_pid_ = 0;
+        exchange_dir_utf8_.clear();
+        {
+            std::scoped_lock slk(status_mutex_);
+            status_ = {};
+        }
+        NotifyUi();
+        return;
+    }
+
     seat_live_ = false;
     if (worker_pipe_) {
         const auto bye = core::JsonValue::MakeObject({{"op", core::JsonValue::MakeString("shutdown")}});
@@ -781,8 +805,50 @@ void AgentSeatBroker::ReleaseSeatAsync() {
     CompleteHumanHelp(true);
     std::thread([this]() {
         std::scoped_lock lk(worker_rpc_mutex_);
+        if (mirror_mode_ && mirror_owner_pid_ != 0) {
+            if (HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, mirror_owner_pid_); hp != nullptr) {
+                TerminateProcess(hp, 0);
+                CloseHandle(hp);
+            }
+        }
         TeardownSeatLocked();
     }).detach();
+}
+
+void AgentSeatBroker::PollExternalSeatMirror() noexcept {
+    std::unique_lock lk(worker_rpc_mutex_, std::try_to_lock);
+    if (!lk.owns_lock() || seat_live_) {
+        return;
+    }
+
+    ExternalSeatMirrorInfo ext{};
+    if (MxcFfiRuntime::QueryLiveExternalSeat(ext)) {
+        if (!mirror_mode_ || mirror_owner_pid_ != ext.owner_pid || exchange_dir_utf8_ != ext.exchange_dir_utf8) {
+            const std::filesystem::path ring_path =
+                std::filesystem::path(Utf8ToWide(ext.exchange_dir_utf8)) / L"frame_ring.bin";
+            std::error_code ec;
+            if (std::filesystem::exists(ring_path, ec) && frame_ring_.OpenOrCreate(ring_path.wstring(), false)) {
+                mirror_mode_ = true;
+                mirror_owner_pid_ = ext.owner_pid;
+                exchange_dir_utf8_ = ext.exchange_dir_utf8;
+                frame_ring_.SetPipStreamingRequested(true);
+                {
+                    std::scoped_lock slk(status_mutex_);
+                    status_.state = core::AgentSeatState::AgentActive;
+                    status_.backend = ext.sandbox_id.empty()
+                        ? core::AgentBackendKind::HostWindow
+                        : core::AgentBackendKind::IsolationSession;
+                    status_.session_id = ext.session_id != 0 ? ext.session_id : 1U;
+                    status_.seat_id_utf8 = ext.sandbox_id;
+                    status_.agent_user_utf8 = "mirror";
+                    status_.last_tool_utf8 = "同步外部 AI 工位画面";
+                }
+                NotifyUi();
+            }
+        }
+    } else if (mirror_mode_) {
+        TeardownSeatLocked();
+    }
 }
 
 } // namespace peek::platform

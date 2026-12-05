@@ -96,7 +96,7 @@ void TestMcpProtocolAndAgentSeatModel() {
     EXPECT_TRUE(pruned[0].anchor_id == 1U && pruned[0].name_utf8 == "确定");
     EXPECT_TRUE(pruned[1].anchor_id == 2U && pruned[1].value_utf8 == "alice");
 
-    // 5. Verify Chromium / VS Code single-instance profile isolation & CDP flag injection
+    // 5. Verify Chromium / VS Code single-instance profile isolation, DComp disable & CDP flag injection
     const std::string edge_args = AgentSeatModel::BuildIsolatedAppArgs(
         "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
         "https://www.bilibili.com",
@@ -104,7 +104,17 @@ void TestMcpProtocolAndAgentSeatModel() {
         true);
     EXPECT_TRUE(edge_args.find("--user-data-dir=\"C:\\Iso\\Prof\\browser_profile\"") != std::string::npos);
     EXPECT_TRUE(edge_args.find("--remote-debugging-port=0") != std::string::npos);
+    EXPECT_TRUE(edge_args.find("--disable-direct-composition") != std::string::npos);
     EXPECT_TRUE(edge_args.find("https://www.bilibili.com") != std::string::npos);
+
+    const std::string custom_udd_args = AgentSeatModel::BuildIsolatedAppArgs(
+        "chrome.exe",
+        "--user-data-dir=\"C:\\Custom\\Prof\" https://example.com",
+        "C:\\Iso\\Prof",
+        true);
+    EXPECT_TRUE(custom_udd_args.find("--user-data-dir=\"C:\\Custom\\Prof\"") != std::string::npos);
+    EXPECT_TRUE(custom_udd_args.find("--disable-direct-composition") != std::string::npos);
+    EXPECT_TRUE(custom_udd_args.find("--remote-debugging-port=0") != std::string::npos);
 }
 
 } // namespace

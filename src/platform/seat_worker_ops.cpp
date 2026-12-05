@@ -143,18 +143,11 @@ HWND DeepestChildAtScreenPoint(HWND parent, POINT screen_pt) noexcept {
 
 } // namespace
 
-SeatWorkerEngine::~SeatWorkerEngine() {
-    if (ext_frame_view_ != nullptr) {
-        UnmapViewOfFile(ext_frame_view_);
-        ext_frame_view_ = nullptr;
-    }
-}
-
 bool SeatWorkerEngine::Initialize(std::string_view profile_dir_utf8, bool host_fallback_mode) noexcept {
     profile_dir_utf8_.assign(profile_dir_utf8);
     host_fallback_mode_ = host_fallback_mode;
 
-    // Create shared on-demand OpenGL framebuffer slot (`gl_frame.bin`) and expose env vars for child apps/JVMs
+    // Create shared on-demand OpenGL/DXGI framebuffer slot (`gl_frame.bin`) and expose env vars for child apps/JVMs
     if (!profile_dir_utf8_.empty()) {
         std::error_code ec;
         const std::filesystem::path prof_path(Utf8ToWide(profile_dir_utf8_));
@@ -191,6 +184,14 @@ bool SeatWorkerEngine::Initialize(std::string_view profile_dir_utf8, bool host_f
             const std::wstring java_opt = L"-javaagent:\"" + jar_fwd + L"\"";
             SetEnvironmentVariableW(L"JDK_JAVA_OPTIONS", java_opt.c_str());
         }
+    }
+
+    if (!host_fallback_mode_) {
+        // Ensure Electron apps spawned inside headless IsolationSession render via GDI-compatible swapchains
+        // instead of occluded DirectComposition surfaces.
+        SetEnvironmentVariableW(
+            L"ELECTRON_EXTRA_LAUNCH_ARGS",
+            L"--disable-direct-composition --disable-features=DirectComposition,CalculateNativeWinOcclusion");
     }
 
     HANDLE hjob = CreateJobObjectW(nullptr, nullptr);
@@ -1118,6 +1119,70 @@ bool HasNonBlackRegion(
     return false;
 }
 
+// Distinguishes genuine rendered UI/webpage/3D content from uniform unpainted shells
+// (e.g. solid #FFFFFF white or #202020 dark-mode background painted by PrintWindow when DComp is occluded).
+bool HasVariedVisualContent(
+    const std::uint32_t* px,
+    int buf_w,
+    int buf_h,
+    int rx,
+    int ry,
+    int rw,
+    int rh) noexcept {
+    if (px == nullptr || buf_w <= 0 || buf_h <= 0 || rw <= 8 || rh <= 8) {
+        return false;
+    }
+    const int x0 = std::clamp(rx, 0, buf_w - 1);
+    const int y0 = std::clamp(ry, 0, buf_h - 1);
+    const int x1 = std::clamp(rx + rw, x0 + 1, buf_w);
+    const int y1 = std::clamp(ry + rh, y0 + 1, buf_h);
+    const int step_x = std::max(1, (x1 - x0) / 24);
+    const int step_y = std::max(1, (y1 - y0) / 24);
+
+    int non_black = 0;
+    int edge_jumps = 0;
+    std::uint16_t buckets[8]{};
+    int num_buckets = 0;
+
+    for (int y = y0; y < y1; y += step_y) {
+        const std::uint32_t* row = px + static_cast<std::size_t>(y) * buf_w;
+        std::uint32_t prev_c = row[x0] & 0x00FFFFFFU;
+        for (int x = x0; x < x1; x += step_x) {
+            const std::uint32_t c = row[x] & 0x00FFFFFFU;
+            if (c != 0U) {
+                ++non_black;
+            }
+            const int r = static_cast<int>((c >> 16U) & 0xFFU);
+            const int g = static_cast<int>((c >> 8U) & 0xFFU);
+            const int b = static_cast<int>(c & 0xFFU);
+
+            const int pr = static_cast<int>((prev_c >> 16U) & 0xFFU);
+            const int pg = static_cast<int>((prev_c >> 8U) & 0xFFU);
+            const int pb = static_cast<int>(prev_c & 0xFFU);
+            if (std::abs(r - pr) + std::abs(g - pg) + std::abs(b - pb) >= 24) {
+                ++edge_jumps;
+            }
+            prev_c = c;
+
+            const auto q = static_cast<std::uint16_t>(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+            bool known = false;
+            for (int bi = 0; bi < num_buckets; ++bi) {
+                if (buckets[bi] == q) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known && num_buckets < 8) {
+                buckets[num_buckets++] = q;
+            }
+            if (non_black >= 4 && (num_buckets >= 3 || edge_jumps >= 4)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool TryCaptureWindowWgc(
     HWND hwnd,
     std::uint32_t* dst_screen_bgra,
@@ -1273,261 +1338,486 @@ struct ScopedWinHttp {
             h = nullptr;
         }
     }
+    void Reset(HINTERNET handle = nullptr) noexcept {
+        Close();
+        h = handle;
+    }
     ScopedWinHttp(const ScopedWinHttp&) = delete;
     ScopedWinHttp& operator=(const ScopedWinHttp&) = delete;
     explicit operator bool() const noexcept { return h != nullptr; }
 };
 
-bool TryCaptureChromiumCdpIntoScreen(
-    HWND browser_hwnd,
-    IWICImagingFactory* wic,
+bool ReadDevToolsPortFile(
+    const std::filesystem::path& port_file,
+    int& out_port,
+    std::string& out_browser_ws_path) noexcept {
+    out_port = 0;
+    out_browser_ws_path.clear();
+    std::error_code ec;
+    if (!std::filesystem::exists(port_file, ec)) {
+        return false;
+    }
+    std::ifstream in(port_file, std::ios::in);
+    std::string port_line;
+    if (!std::getline(in, port_line)) {
+        return false;
+    }
+    const int p = std::atoi(port_line.c_str());
+    if (p <= 0 || p > 65535) {
+        return false;
+    }
+    out_port = p;
+    std::string ws_line;
+    if (std::getline(in, ws_line)) {
+        while (!ws_line.empty() && (ws_line.back() == '\r' || ws_line.back() == '\n' || ws_line.back() == ' ')) {
+            ws_line.pop_back();
+        }
+        if (ws_line.starts_with("/devtools/")) {
+            out_browser_ws_path = std::move(ws_line);
+        }
+    }
+    return true;
+}
+
+bool DiscoverChromiumDebugEndpoint(
     std::string_view profile_dir_utf8,
+    int& out_port,
+    std::string& out_browser_ws_path) noexcept {
+    std::error_code ec;
+    if (!profile_dir_utf8.empty()) {
+        const std::filesystem::path base(Utf8ToWide(profile_dir_utf8));
+        if (ReadDevToolsPortFile(base / L"browser_profile" / L"DevToolsActivePort", out_port, out_browser_ws_path)) {
+            return true;
+        }
+        if (ReadDevToolsPortFile(base / L"vscode_profile" / L"DevToolsActivePort", out_port, out_browser_ws_path)) {
+            return true;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
+            if (entry.is_directory(ec)) {
+                if (ReadDevToolsPortFile(entry.path() / L"DevToolsActivePort", out_port, out_browser_ws_path)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Also discover Playwright / Puppeteer / default browser profiles in the isolated user's %TEMP% and %LOCALAPPDATA%
+    wchar_t tmp_buf[MAX_PATH * 2]{};
+    const DWORD tmp_len = GetTempPathW(static_cast<DWORD>(std::size(tmp_buf)), tmp_buf);
+    if (tmp_len > 0 && tmp_len < std::size(tmp_buf)) {
+        for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(tmp_buf), ec)) {
+            if (entry.is_directory(ec)) {
+                if (ReadDevToolsPortFile(entry.path() / L"DevToolsActivePort", out_port, out_browser_ws_path)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    wchar_t lad_buf[MAX_PATH * 2]{};
+    const DWORD lad_len = GetEnvironmentVariableW(L"LOCALAPPDATA", lad_buf, static_cast<DWORD>(std::size(lad_buf)));
+    if (lad_len > 0 && lad_len < std::size(lad_buf)) {
+        const std::filesystem::path lad(lad_buf);
+        if (ReadDevToolsPortFile(lad / L"Microsoft" / L"Edge" / L"User Data" / L"DevToolsActivePort", out_port, out_browser_ws_path)) {
+            return true;
+        }
+        if (ReadDevToolsPortFile(lad / L"Google" / L"Chrome" / L"User Data" / L"DevToolsActivePort", out_port, out_browser_ws_path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HttpGetLocalJson(HINTERNET conn, const wchar_t* path_w, std::string& out_json) {
+    out_json.clear();
+    ScopedWinHttp req(WinHttpOpenRequest(
+        conn, L"GET", path_w, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
+    if (!req) return false;
+    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) {
+        return false;
+    }
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req.h, &avail) || avail == 0) break;
+        const std::size_t old_sz = out_json.size();
+        out_json.resize(old_sz + avail);
+        DWORD read_n = 0;
+        if (!WinHttpReadData(req.h, out_json.data() + old_sz, avail, &read_n) || read_n == 0) {
+            out_json.resize(old_sz);
+            break;
+        }
+        out_json.resize(old_sz + read_n);
+    }
+    return !out_json.empty();
+}
+
+bool DecodeWicJpegIntoRect(
+    IWICImagingFactory* wic,
+    const std::vector<std::uint8_t>& jpg_bytes,
     std::uint32_t* dst_screen_bgra,
     int scr_w,
     int scr_h,
-    RECT& out_doc_rect) noexcept {
-    if (wic == nullptr || dst_screen_bgra == nullptr || profile_dir_utf8.empty()) {
+    int dst_x,
+    int dst_y,
+    int dst_w,
+    int dst_h) noexcept {
+    if (wic == nullptr || dst_screen_bgra == nullptr || jpg_bytes.size() < 64U || dst_w < 16 || dst_h < 16) {
         return false;
     }
-    try {
-        const std::filesystem::path port_file =
-            std::filesystem::path(Utf8ToWide(profile_dir_utf8)) / L"browser_profile" / L"DevToolsActivePort";
-        std::error_code ec;
-        if (!std::filesystem::exists(port_file, ec)) {
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) {
+        return false;
+    }
+    ULONG written = 0;
+    if (FAILED(stream->Write(jpg_bytes.data(), static_cast<ULONG>(jpg_bytes.size()), &written))) {
+        return false;
+    }
+    const LARGE_INTEGER zero{};
+    (void)stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame_dec;
+    if (FAILED(decoder->GetFrame(0, &frame_dec)) || !frame_dec) {
+        return false;
+    }
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) {
+        return false;
+    }
+    if (FAILED(scaler->Initialize(
+            frame_dec.Get(),
+            static_cast<UINT>(dst_w),
+            static_cast<UINT>(dst_h),
+            WICBitmapInterpolationModeFant))) {
+        return false;
+    }
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) {
+        return false;
+    }
+    if (FAILED(conv->Initialize(
+            scaler.Get(),
+            GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    std::vector<std::uint32_t> page_px(static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h));
+    if (FAILED(conv->CopyPixels(
+            nullptr,
+            static_cast<UINT>(dst_w * 4),
+            static_cast<UINT>(page_px.size() * 4U),
+            reinterpret_cast<BYTE*>(page_px.data())))) {
+        return false;
+    }
+
+    for (int row = 0; row < dst_h; ++row) {
+        const int dy = dst_y + row;
+        if (dy < 0 || dy >= scr_h) continue;
+        const std::uint32_t* srow = page_px.data() + static_cast<std::size_t>(row) * dst_w;
+        std::uint32_t* drow = dst_screen_bgra + static_cast<std::size_t>(dy) * scr_w;
+        for (int col = 0; col < dst_w; ++col) {
+            const int dx = dst_x + col;
+            if (dx < 0 || dx >= scr_w) continue;
+            drow[dx] = srow[col] | 0xFF000000U;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+// Persistent, non-exclusive Browser-level CDP client (`/devtools/browser/<guid>` + `Target.attachToTarget(flatten:true)`).
+// Keeps one reusable WebSocket open across 8fps PiP frames (~8ms latency) and never kicks off Playwright / DevTools!
+struct SeatWorkerEngine::CdpPersistentClient {
+    ScopedWinHttp session;
+    ScopedWinHttp conn;
+    ScopedWinHttp ws;
+    int connected_port{0};
+    std::string connected_path;
+    std::string attached_target_id;
+    std::string flat_session_id;
+    int next_id{1};
+    std::vector<char> rx_chunk;
+
+    CdpPersistentClient() : rx_chunk(64 * 1024) {}
+
+    void Reset() noexcept {
+        if (ws) {
+            (void)WinHttpWebSocketClose(ws.h, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+        }
+        ws.Close();
+        conn.Close();
+        session.Close();
+        connected_port = 0;
+        connected_path.clear();
+        attached_target_id.clear();
+        flat_session_id.clear();
+    }
+
+    bool EnsureConnected(int port, const std::string& ws_path) noexcept {
+        if (ws && connected_port == port && connected_path == ws_path) {
+            return true;
+        }
+        Reset();
+        if (port <= 0 || ws_path.empty()) {
             return false;
         }
-
-        int port = 0;
-        {
-            std::ifstream in(port_file, std::ios::in);
-            std::string port_line;
-            if (!std::getline(in, port_line)) {
-                return false;
-            }
-            port = std::atoi(port_line.c_str());
-        }
-        if (port <= 0 || port > 65535) {
-            return false;
-        }
-
-        ScopedWinHttp session(WinHttpOpen(
-            L"PeekDeckWorker/1.0",
+        session.Reset(WinHttpOpen(
+            L"IsoDeskWorker/2.0",
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
             0));
         if (!session) return false;
-        WinHttpSetTimeouts(session.h, 150, 150, 500, 1200);
+        WinHttpSetTimeouts(session.h, 120, 120, 400, 900);
 
-        ScopedWinHttp conn(WinHttpConnect(session.h, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0));
-        if (!conn) return false;
-
-        // 1. Query /json/list to locate the active page target & URL
-        std::string list_json;
-        {
-            ScopedWinHttp req(WinHttpOpenRequest(
-                conn.h, L"GET", L"/json/list", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
-            if (!req) return false;
-            if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-                !WinHttpReceiveResponse(req.h, nullptr)) {
-                return false;
-            }
-            for (;;) {
-                DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(req.h, &avail) || avail == 0) break;
-                const std::size_t old_sz = list_json.size();
-                list_json.resize(old_sz + avail);
-                DWORD read_n = 0;
-                if (!WinHttpReadData(req.h, list_json.data() + old_sz, avail, &read_n) || read_n == 0) {
-                    list_json.resize(old_sz);
-                    break;
-                }
-                list_json.resize(old_sz + read_n);
-            }
-        }
-
-        const auto list_doc = core::McpProtocol::ParseJson(list_json);
-        if (!list_doc || !list_doc->IsArray()) {
+        conn.Reset(WinHttpConnect(session.h, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0));
+        if (!conn) {
+            Reset();
             return false;
         }
 
-        std::string ws_url;
-        for (const auto& entry : list_doc->arr_val) {
-            if (entry.GetString("type") == "page") {
-                const std::string u = entry.GetString("url");
-                const std::string wsu = entry.GetString("webSocketDebuggerUrl");
-                if (!wsu.empty() && !u.starts_with("devtools://")) {
-                    ws_url = wsu;
-                    break;
-                }
-            }
-        }
-        if (ws_url.empty()) {
-            return false;
-        }
-
-        // Extract path component from ws://127.0.0.1:<port>/devtools/page/<id>
-        std::string ws_path = "/devtools/page";
-        if (const auto slash_pos = ws_url.find("/devtools/"); slash_pos != std::string::npos) {
-            ws_path = ws_url.substr(slash_pos);
-        }
-        const std::wstring w_ws_path = Utf8ToWide(ws_path);
-
-        // 2. Upgrade to WebSocket & call Page.captureScreenshot
+        const std::wstring wpath = Utf8ToWide(ws_path);
         ScopedWinHttp up_req(WinHttpOpenRequest(
-            conn.h, L"GET", w_ws_path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
-        if (!up_req) return false;
-        if (!WinHttpSetOption(up_req.h, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0)) {
-            return false;
-        }
-        if (!WinHttpSendRequest(up_req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            conn.h, L"GET", wpath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
+        if (!up_req ||
+            !WinHttpSetOption(up_req.h, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
+            !WinHttpSendRequest(up_req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
             !WinHttpReceiveResponse(up_req.h, nullptr)) {
+            Reset();
             return false;
         }
 
-        ScopedWinHttp ws(WinHttpWebSocketCompleteUpgrade(up_req.h, 0));
-        if (!ws) return false;
+        ws.Reset(WinHttpWebSocketCompleteUpgrade(up_req.h, 0));
         up_req.Close();
+        if (!ws) {
+            Reset();
+            return false;
+        }
+        connected_port = port;
+        connected_path = ws_path;
+        return true;
+    }
 
-        static constexpr const char kCaptureCmd[] =
-            R"({"id":1,"method":"Page.captureScreenshot","params":{"format":"jpeg","quality":82}})";
+    std::optional<core::JsonValue> CallRpc(const std::string& req_json, int expected_id) {
+        if (!ws) return std::nullopt;
         if (WinHttpWebSocketSend(
                 ws.h,
                 WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                const_cast<char*>(kCaptureCmd),
-                static_cast<DWORD>(sizeof(kCaptureCmd) - 1U)) != NO_ERROR) {
-            return false;
+                const_cast<char*>(req_json.data()),
+                static_cast<DWORD>(req_json.size())) != NO_ERROR) {
+            return std::nullopt;
         }
 
-        std::string ws_reply;
-        ws_reply.reserve(128 * 1024);
-        std::vector<char> chunk(64 * 1024);
-        for (int iter = 0; iter < 128; ++iter) {
-            DWORD got = 0;
-            WINHTTP_WEB_SOCKET_BUFFER_TYPE btype = WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;
-            if (WinHttpWebSocketReceive(ws.h, chunk.data(), static_cast<DWORD>(chunk.size()), &got, &btype) != NO_ERROR) {
-                return false;
+        // Read messages, skipping async CDP event notifications until `id == expected_id` arrives
+        for (int msg_idx = 0; msg_idx < 32; ++msg_idx) {
+            std::string msg_buf;
+            msg_buf.reserve(64 * 1024);
+            for (int frag = 0; frag < 256; ++frag) {
+                DWORD got = 0;
+                WINHTTP_WEB_SOCKET_BUFFER_TYPE btype = WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;
+                if (WinHttpWebSocketReceive(
+                        ws.h,
+                        rx_chunk.data(),
+                        static_cast<DWORD>(rx_chunk.size()),
+                        &got,
+                        &btype) != NO_ERROR) {
+                    return std::nullopt;
+                }
+                if (btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                    return std::nullopt;
+                }
+                if (got > 0) {
+                    msg_buf.append(rx_chunk.data(), got);
+                }
+                if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
+                    break;
+                }
             }
-            if (got > 0) {
-                ws_reply.append(chunk.data(), got);
-            }
-            if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
-                break;
-            }
-            if (btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
-                break;
-            }
-        }
-        (void)WinHttpWebSocketClose(ws.h, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-
-        const auto ws_doc = core::McpProtocol::ParseJson(ws_reply);
-        if (!ws_doc || !ws_doc->IsObject()) {
-            return false;
-        }
-        const core::JsonValue* res_obj = ws_doc->Find("result");
-        if (res_obj == nullptr) {
-            return false;
-        }
-        const std::string data_b64 = res_obj->GetString("data");
-        if (data_b64.empty()) {
-            return false;
-        }
-        const std::vector<std::uint8_t> jpg_bytes = core::AgentSeatModel::DecodeBase64(data_b64);
-        if (jpg_bytes.size() < 64U) {
-            return false;
-        }
-
-        // 3. Locate actual Blink render widget screen bounds for exact human input mapping,
-        // and render the webpage 100% full-bleed edge-to-edge across (0, 0, scr_w, scr_h) with ZERO black bars!
-        RECT doc_rc{0, 79, scr_w, scr_h};
-        if (browser_hwnd != nullptr && IsWindow(browser_hwnd)) {
-            HWND rwh = FindWindowExW(browser_hwnd, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr);
-            RECT rrc{};
-            if (rwh != nullptr && GetWindowRect(rwh, &rrc) &&
-                (rrc.right - rrc.left) > 64 && (rrc.bottom - rrc.top) > 64) {
-                doc_rc = rrc;
-            } else if (GetWindowRect(browser_hwnd, &rrc) && (rrc.bottom - rrc.top) > 120) {
-                doc_rc = {rrc.left, rrc.top + 79, rrc.right, rrc.bottom};
+            const auto doc = core::McpProtocol::ParseJson(msg_buf);
+            if (doc && doc->IsObject() && doc->GetInt("id", -1) == expected_id) {
+                return doc;
             }
         }
-        out_doc_rect = doc_rc;
+        return std::nullopt;
+    }
 
-        const int content_x = 0;
-        const int content_y = 0;
-        const int content_w = std::max(16, scr_w);
-        const int content_h = std::max(16, scr_h);
-
-        ComPtr<IStream> stream;
-        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) {
-            return false;
-        }
-        ULONG written = 0;
-        if (FAILED(stream->Write(jpg_bytes.data(), static_cast<ULONG>(jpg_bytes.size()), &written))) {
-            return false;
-        }
-        const LARGE_INTEGER zero{};
-        (void)stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-
-        ComPtr<IWICBitmapDecoder> decoder;
-        if (FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder) {
-            return false;
-        }
-        ComPtr<IWICBitmapFrameDecode> frame_dec;
-        if (FAILED(decoder->GetFrame(0, &frame_dec)) || !frame_dec) {
-            return false;
-        }
-        ComPtr<IWICBitmapScaler> scaler;
-        if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) {
-            return false;
-        }
-        if (FAILED(scaler->Initialize(
-                frame_dec.Get(),
-                static_cast<UINT>(content_w),
-                static_cast<UINT>(content_h),
-                WICBitmapInterpolationModeFant))) {
-            return false;
-        }
-        ComPtr<IWICFormatConverter> conv;
-        if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) {
-            return false;
-        }
-        if (FAILED(conv->Initialize(
-                scaler.Get(),
-                GUID_WICPixelFormat32bppBGRA,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeCustom))) {
+    bool CaptureViaBrowserWsOnce(int port, const std::string& browser_ws_path, std::vector<std::uint8_t>& out_jpg) {
+        if (!EnsureConnected(port, browser_ws_path)) {
             return false;
         }
 
-        std::vector<std::uint32_t> page_px(static_cast<std::size_t>(content_w) * content_h);
-        if (FAILED(conv->CopyPixels(
-                nullptr,
-                static_cast<UINT>(content_w * 4),
-                static_cast<UINT>(page_px.size() * 4U),
-                reinterpret_cast<BYTE*>(page_px.data())))) {
-            return false;
-        }
+        const int id_targets = next_id++;
+        const auto targets_doc = CallRpc(
+            std::format(R"({{"id":{},"method":"Target.getTargets"}})", id_targets),
+            id_targets);
+        if (!targets_doc) return false;
+        const core::JsonValue* t_res = targets_doc->Find("result");
+        const core::JsonValue* t_arr = (t_res != nullptr) ? t_res->Find("targetInfos") : nullptr;
+        if (t_arr == nullptr || !t_arr->IsArray()) return false;
 
-        for (int row = 0; row < content_h; ++row) {
-            const int dy = content_y + row;
-            if (dy < 0 || dy >= scr_h) continue;
-            const std::uint32_t* srow = page_px.data() + static_cast<std::size_t>(row) * content_w;
-            std::uint32_t* drow = dst_screen_bgra + static_cast<std::size_t>(dy) * scr_w;
-            for (int col = 0; col < content_w; ++col) {
-                const int dx = content_x + col;
-                if (dx < 0 || dx >= scr_w) continue;
-                drow[dx] = srow[col] | 0xFF000000U;
+        std::string chosen_tid;
+        for (const auto& item : t_arr->arr_val) {
+            if (item.GetString("type") == "page") {
+                const std::string u = item.GetString("url");
+                const std::string tid = item.GetString("targetId");
+                if (tid.empty() || u.starts_with("devtools://")) continue;
+                if (chosen_tid.empty() || !u.starts_with("about:blank")) {
+                    chosen_tid = tid;
+                    if (!u.starts_with("about:blank")) break;
+                }
             }
         }
-        return true;
-    } catch (...) {
-        return false;
+        if (chosen_tid.empty()) return false;
+
+        if (chosen_tid != attached_target_id || flat_session_id.empty()) {
+            const int id_att = next_id++;
+            const auto att_doc = CallRpc(
+                std::format(
+                    R"({{"id":{},"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}})",
+                    id_att,
+                    core::McpProtocol::EscapeJsonString(chosen_tid)),
+                id_att);
+            if (!att_doc) return false;
+            const core::JsonValue* a_res = att_doc->Find("result");
+            if (a_res == nullptr) return false;
+            flat_session_id = a_res->GetString("sessionId");
+            if (flat_session_id.empty()) return false;
+            attached_target_id = chosen_tid;
+        }
+
+        const int id_cap = next_id++;
+        const auto cap_doc = CallRpc(
+            std::format(
+                R"({{"id":{},"sessionId":"{}","method":"Page.captureScreenshot","params":{{"format":"jpeg","quality":82}}}})",
+                id_cap,
+                core::McpProtocol::EscapeJsonString(flat_session_id)),
+            id_cap);
+        if (!cap_doc) {
+            attached_target_id.clear();
+            flat_session_id.clear();
+            return false;
+        }
+        const core::JsonValue* c_res = cap_doc->Find("result");
+        if (c_res == nullptr) {
+            attached_target_id.clear();
+            flat_session_id.clear();
+            return false;
+        }
+        const std::string b64 = c_res->GetString("data");
+        if (b64.empty()) return false;
+        out_jpg = core::AgentSeatModel::DecodeBase64(b64);
+        return out_jpg.size() >= 64U;
+    }
+
+    bool CaptureActivePageJpeg(int port, std::string browser_ws_path, std::vector<std::uint8_t>& out_jpg) noexcept {
+        try {
+            out_jpg.clear();
+            if (port <= 0) return false;
+
+            if (browser_ws_path.empty()) {
+                ScopedWinHttp s(WinHttpOpen(
+                    L"IsoDeskWorker/2.0",
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    WINHTTP_NO_PROXY_NAME,
+                    WINHTTP_NO_PROXY_BYPASS,
+                    0));
+                if (s) {
+                    WinHttpSetTimeouts(s.h, 120, 120, 350, 700);
+                    ScopedWinHttp c(WinHttpConnect(s.h, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0));
+                    std::string ver_json;
+                    if (c && HttpGetLocalJson(c.h, L"/json/version", ver_json)) {
+                        if (const auto vdoc = core::McpProtocol::ParseJson(ver_json); vdoc && vdoc->IsObject()) {
+                            const std::string wsu = vdoc->GetString("webSocketDebuggerUrl");
+                            if (const auto sp = wsu.find("/devtools/"); sp != std::string::npos) {
+                                browser_ws_path = wsu.substr(sp);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!browser_ws_path.empty()) {
+                if (CaptureViaBrowserWsOnce(port, browser_ws_path, out_jpg)) {
+                    return true;
+                }
+                Reset();
+                if (CaptureViaBrowserWsOnce(port, browser_ws_path, out_jpg)) {
+                    return true;
+                }
+                Reset();
+            }
+
+            // Fallback: direct /json/list -> /devtools/page/<id>
+            ScopedWinHttp s(WinHttpOpen(
+                L"IsoDeskWorker/2.0",
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS,
+                0));
+            if (!s) return false;
+            WinHttpSetTimeouts(s.h, 120, 120, 400, 900);
+            ScopedWinHttp c(WinHttpConnect(s.h, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0));
+            if (!c) return false;
+
+            std::string list_json;
+            if (!HttpGetLocalJson(c.h, L"/json/list", list_json)) return false;
+            const auto list_doc = core::McpProtocol::ParseJson(list_json);
+            if (!list_doc || !list_doc->IsArray()) return false;
+
+            std::string page_ws_path;
+            for (const auto& entry : list_doc->arr_val) {
+                if (entry.GetString("type") == "page") {
+                    const std::string u = entry.GetString("url");
+                    const std::string wsu = entry.GetString("webSocketDebuggerUrl");
+                    if (!wsu.empty() && !u.starts_with("devtools://")) {
+                        if (const auto sp = wsu.find("/devtools/"); sp != std::string::npos) {
+                            page_ws_path = wsu.substr(sp);
+                            if (!u.starts_with("about:blank")) break;
+                        }
+                    }
+                }
+            }
+            if (page_ws_path.empty()) return false;
+
+            if (!EnsureConnected(port, page_ws_path)) return false;
+            const int id_cap = next_id++;
+            const auto cap_doc = CallRpc(
+                std::format(
+                    R"({{"id":{},"method":"Page.captureScreenshot","params":{{"format":"jpeg","quality":82}}}})",
+                    id_cap),
+                id_cap);
+            Reset();
+            if (!cap_doc) return false;
+            const core::JsonValue* res_obj = cap_doc->Find("result");
+            if (res_obj == nullptr) return false;
+            out_jpg = core::AgentSeatModel::DecodeBase64(res_obj->GetString("data"));
+            return out_jpg.size() >= 64U;
+        } catch (...) {
+            Reset();
+            return false;
+        }
+    }
+};
+
+SeatWorkerEngine::SeatWorkerEngine()
+    : cdp_client_(std::make_unique<CdpPersistentClient>()) {}
+
+SeatWorkerEngine::~SeatWorkerEngine() {
+    cdp_client_.reset();
+    if (ext_frame_view_ != nullptr) {
+        UnmapViewOfFile(ext_frame_view_);
+        ext_frame_view_ = nullptr;
     }
 }
-
-} // namespace
 
 bool SeatWorkerEngine::CaptureScreenAndEncode(
     const std::vector<core::AgentWindowSummary>& windows,
@@ -1570,11 +1860,10 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
         DeleteObject(dark_bg);
     }
 
-    // Composite top-level seat windows in back-to-front Z-order:
-    // 1) PrintWindow(PW_RENDERFULLCONTENT) -> PrintWindow(0), ONLY blitting if non-black (never clobbering screen_dc with black!)
-    // 2) Windows.Graphics.Capture (CreateForWindow) fallback if both PrintWindow and screen_dc are black (e.g. DComp in headless session)
     active_cdp_doc_rect_ = {0, 0, 0, 0};
     auto* screen_px = static_cast<std::uint32_t*>(dib_bits);
+    bool any_meaningful_window = false;
+
     for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
         HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(it->hwnd_id));
         if (hwnd == nullptr || !IsWindow(hwnd) || IsIconic(hwnd)) {
@@ -1582,7 +1871,12 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
         }
         const int ww = std::clamp(it->bounds_px.width, 16, scr_w);
         const int wh = std::clamp(it->bounds_px.height, 16, scr_h);
+        const int local_in_x = std::min(24, ww / 4);
+        const int local_in_y = std::min(56, wh / 3);
+        const int local_in_w = std::max(8, ww - local_in_x * 2);
+        const int local_in_h = std::max(8, wh - local_in_y - local_in_x);
 
+        bool pw_client_varied = false;
         BITMAPINFO wbmi{};
         wbmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         wbmi.bmiHeader.biWidth = ww;
@@ -1598,127 +1892,146 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
             HGDIOBJ old_wb = SelectObject(win_dc, win_bmp);
             const auto* wpx = static_cast<const std::uint32_t*>(win_bits);
 
-            bool got_valid = false;
+            bool got_non_black = false;
             if (PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT) &&
                 HasNonBlackRegion(wpx, ww, wh, 0, 0, ww, wh)) {
-                got_valid = true;
+                got_non_black = true;
             } else {
                 std::memset(win_bits, 0, static_cast<std::size_t>(ww) * wh * 4U);
                 if (PrintWindow(hwnd, win_dc, 0) &&
                     HasNonBlackRegion(wpx, ww, wh, 0, 0, ww, wh)) {
-                    got_valid = true;
+                    got_non_black = true;
                 }
             }
 
-            if (got_valid) {
+            if (got_non_black) {
+                pw_client_varied = HasVariedVisualContent(wpx, ww, wh, local_in_x, local_in_y, local_in_w, local_in_h);
                 (void)BitBlt(mem_dc, it->bounds_px.x, it->bounds_px.y, ww, wh, win_dc, 0, 0, SRCCOPY);
+                if (pw_client_varied) {
+                    any_meaningful_window = true;
+                }
             }
             SelectObject(win_dc, old_wb);
         }
         if (win_bmp != nullptr) DeleteObject(win_bmp);
         DeleteDC(win_dc);
 
-        const int cin_x = it->bounds_px.x + std::min(24, ww / 4);
-        const int cin_y = it->bounds_px.y + std::min(48, wh / 3);
-        const int cin_w = std::max(8, ww - std::min(24, ww / 4) * 2);
-        const int cin_h = std::max(8, wh - std::min(48, wh / 3) - std::min(24, ww / 4));
-        if (!HasNonBlackRegion(screen_px, scr_w, scr_h, cin_x, cin_y, cin_w, cin_h)) {
-            bool captured = TryCaptureWindowWgc(hwnd, screen_px, scr_w, scr_h, it->bounds_px.x, it->bounds_px.y);
-            if (!captured && it->class_utf8 == "Chrome_WidgetWin_1") {
-                RECT doc_rc{};
-                if (TryCaptureChromiumCdpIntoScreen(
-                        hwnd,
-                        wic_.Get(),
-                        profile_dir_utf8_,
-                        screen_px,
-                        scr_w,
-                        scr_h,
-                        doc_rc)) {
-                    active_cdp_doc_rect_ = doc_rc;
-                    captured = true;
+        // Chromium / Edge / Electron: NEVER let a flat white/grey PrintWindow shell skip CDP webpage capture!
+        if (it->class_utf8 == "Chrome_WidgetWin_1") {
+            int cdp_port = 0;
+            std::string browser_ws_path;
+            if ((!pw_client_varied || (windows.size() == 1U && !annotate_som)) &&
+                cdp_client_ &&
+                DiscoverChromiumDebugEndpoint(profile_dir_utf8_, cdp_port, browser_ws_path)) {
+                std::vector<std::uint8_t> jpg_bytes;
+                if (cdp_client_->CaptureActivePageJpeg(cdp_port, browser_ws_path, jpg_bytes)) {
+                    RECT doc_rc{0, 79, scr_w, scr_h};
+                    HWND rwh = FindWindowExW(hwnd, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr);
+                    RECT rrc{};
+                    if (rwh != nullptr && GetWindowRect(rwh, &rrc) &&
+                        (rrc.right - rrc.left) > 64 && (rrc.bottom - rrc.top) > 64) {
+                        doc_rc = rrc;
+                    } else if (GetWindowRect(hwnd, &rrc) && (rrc.bottom - rrc.top) > 120) {
+                        doc_rc = {rrc.left, rrc.top + 79, rrc.right, rrc.bottom};
+                    }
+
+                    const bool full_bleed_pip = (windows.size() == 1U && !annotate_som);
+                    const int dst_x = full_bleed_pip ? 0 : doc_rc.left;
+                    const int dst_y = full_bleed_pip ? 0 : doc_rc.top;
+                    const int dst_w = full_bleed_pip ? scr_w : std::max(16, static_cast<int>(doc_rc.right - doc_rc.left));
+                    const int dst_h = full_bleed_pip ? scr_h : std::max(16, static_cast<int>(doc_rc.bottom - doc_rc.top));
+
+                    if (DecodeWicJpegIntoRect(wic_.Get(), jpg_bytes, screen_px, scr_w, scr_h, dst_x, dst_y, dst_w, dst_h)) {
+                        if (full_bleed_pip) {
+                            active_cdp_doc_rect_ = doc_rc;
+                        }
+                        any_meaningful_window = true;
+                        pw_client_varied = true;
+                    }
                 }
             }
-            if (!captured && ext_frame_view_ != nullptr) {
-                auto* ext_hdr = reinterpret_cast<core::AgentExternalFrameHeader*>(ext_frame_view_);
-                const std::uint64_t next_req = ext_hdr->request_seq + 1ULL;
-                ext_hdr->request_seq = next_req;
-                MemoryBarrier();
-                for (int wait_i = 0; wait_i < 16 && ext_hdr->captured_seq != next_req; ++wait_i) {
-                    Sleep(5);
-                }
-                if (ext_hdr->captured_seq == next_req &&
-                    ext_hdr->width >= 8U && ext_hdr->width <= core::kAgentMaxFrameWidth &&
-                    ext_hdr->height >= 8U && ext_hdr->height <= core::kAgentMaxFrameHeight) {
-                    const int gw = static_cast<int>(ext_hdr->width);
-                    const int gh = static_cast<int>(ext_hdr->height);
-                    const auto* gl_px = reinterpret_cast<const std::uint32_t*>(
-                        ext_frame_view_ + sizeof(core::AgentExternalFrameHeader));
+        }
 
-                    RECT crc{};
-                    POINT cpt{0, 0};
-                    GetClientRect(hwnd, &crc);
-                    ClientToScreen(hwnd, &cpt);
+        // Non-browser GPU / OpenGL / LWJGL window (where PrintWindow painted only black or uniform #FFFFFF/#202020 shell):
+        if (!pw_client_varied && ext_frame_view_ != nullptr) {
+            auto* ext_hdr = reinterpret_cast<core::AgentExternalFrameHeader*>(ext_frame_view_);
+            const std::uint64_t next_req = ext_hdr->request_seq + 1ULL;
+            ext_hdr->request_seq = next_req;
+            MemoryBarrier();
+            for (int wait_i = 0; wait_i < 16 && ext_hdr->captured_seq != next_req; ++wait_i) {
+                Sleep(5);
+            }
+            if (ext_hdr->captured_seq == next_req &&
+                ext_hdr->width >= 8U && ext_hdr->width <= core::kAgentMaxFrameWidth &&
+                ext_hdr->height >= 8U && ext_hdr->height <= core::kAgentMaxFrameHeight) {
+                const int gw = static_cast<int>(ext_hdr->width);
+                const int gh = static_cast<int>(ext_hdr->height);
+                const auto* gl_px = reinterpret_cast<const std::uint32_t*>(
+                    ext_frame_view_ + sizeof(core::AgentExternalFrameHeader));
 
-                    if (windows.size() == 1U && !annotate_som) {
-                        // Single focused OpenGL game/app window: deliver native full-bleed 1:1 game framebuffer!
-                        active_cdp_doc_rect_ = {cpt.x, cpt.y, cpt.x + gw, cpt.y + gh};
-                        if (frame_ring.IsOpen()) {
-                            frame_ring.WriteFrameBgra(
-                                gl_px,
-                                static_cast<std::uint32_t>(gw),
-                                static_cast<std::uint32_t>(gh),
-                                static_cast<std::uint32_t>(gw * 4),
-                                core::AgentSeatState::AgentActive,
-                                "Active");
-                        }
-                        if (encode_jpeg && wic_) {
-                            ComPtr<IWICBitmap> wic_bmp;
-                            if (SUCCEEDED(wic_->CreateBitmapFromMemory(
-                                    static_cast<UINT>(gw),
-                                    static_cast<UINT>(gh),
-                                    GUID_WICPixelFormat32bppBGRA,
-                                    static_cast<UINT>(gw * 4),
-                                    static_cast<UINT>(gw * gh * 4),
-                                    const_cast<BYTE*>(reinterpret_cast<const BYTE*>(gl_px)),
-                                    &wic_bmp)) &&
-                                wic_bmp) {
-                                ComPtr<IStream> mem_stream;
-                                if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) && mem_stream) {
-                                    ComPtr<IWICBitmapEncoder> encoder;
-                                    if (SUCCEEDED(wic_->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
-                                        SUCCEEDED(encoder->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) {
-                                        ComPtr<IWICBitmapFrameEncode> frame;
-                                        ComPtr<IPropertyBag2> props;
-                                        if (SUCCEEDED(encoder->CreateNewFrame(&frame, &props)) && frame) {
-                                            if (props) {
-                                                PROPBAG2 opt{};
-                                                wchar_t qname[] = L"ImageQuality";
-                                                opt.pstrName = qname;
-                                                VARIANT var{};
-                                                var.vt = VT_R4;
-                                                var.fltVal = 0.82f;
-                                                (void)props->Write(1, &opt, &var);
-                                            }
-                                            if (SUCCEEDED(frame->Initialize(props.Get()))) {
-                                                (void)frame->SetSize(static_cast<UINT>(gw), static_cast<UINT>(gh));
-                                                WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
-                                                (void)frame->SetPixelFormat(&fmt);
-                                                (void)frame->WriteSource(wic_bmp.Get(), nullptr);
-                                                if (SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit())) {
-                                                    STATSTG stg{};
-                                                    if (SUCCEEDED(mem_stream->Stat(&stg, STATFLAG_NONAME)) &&
-                                                        stg.cbSize.QuadPart > 0) {
-                                                        const auto sz = static_cast<std::size_t>(stg.cbSize.QuadPart);
-                                                        std::vector<std::uint8_t> jpg_bytes(sz);
-                                                        const LARGE_INTEGER zero{};
-                                                        (void)mem_stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-                                                        ULONG cb_read = 0;
-                                                        if (SUCCEEDED(mem_stream->Read(
-                                                                jpg_bytes.data(), static_cast<ULONG>(sz), &cb_read)) &&
-                                                            cb_read > 0) {
-                                                            jpg_bytes.resize(cb_read);
-                                                            out_jpeg_base64 = core::AgentSeatModel::EncodeBase64(jpg_bytes);
-                                                        }
+                RECT crc{};
+                POINT cpt{0, 0};
+                GetClientRect(hwnd, &crc);
+                ClientToScreen(hwnd, &cpt);
+
+                if (windows.size() == 1U && !annotate_som) {
+                    active_cdp_doc_rect_ = {cpt.x, cpt.y, cpt.x + gw, cpt.y + gh};
+                    if (frame_ring.IsOpen()) {
+                        frame_ring.WriteFrameBgra(
+                            gl_px,
+                            static_cast<std::uint32_t>(gw),
+                            static_cast<std::uint32_t>(gh),
+                            static_cast<std::uint32_t>(gw * 4),
+                            core::AgentSeatState::AgentActive,
+                            "Active");
+                    }
+                    if (encode_jpeg && wic_) {
+                        ComPtr<IWICBitmap> wic_bmp;
+                        if (SUCCEEDED(wic_->CreateBitmapFromMemory(
+                                static_cast<UINT>(gw),
+                                static_cast<UINT>(gh),
+                                GUID_WICPixelFormat32bppBGRA,
+                                static_cast<UINT>(gw * 4),
+                                static_cast<UINT>(gw * gh * 4),
+                                const_cast<BYTE*>(reinterpret_cast<const BYTE*>(gl_px)),
+                                &wic_bmp)) &&
+                            wic_bmp) {
+                            ComPtr<IStream> mem_stream;
+                            if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) && mem_stream) {
+                                ComPtr<IWICBitmapEncoder> encoder;
+                                if (SUCCEEDED(wic_->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
+                                    SUCCEEDED(encoder->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) {
+                                    ComPtr<IWICBitmapFrameEncode> frame;
+                                    ComPtr<IPropertyBag2> props;
+                                    if (SUCCEEDED(encoder->CreateNewFrame(&frame, &props)) && frame) {
+                                        if (props) {
+                                            PROPBAG2 opt{};
+                                            wchar_t qname[] = L"ImageQuality";
+                                            opt.pstrName = qname;
+                                            VARIANT var{};
+                                            var.vt = VT_R4;
+                                            var.fltVal = 0.82f;
+                                            (void)props->Write(1, &opt, &var);
+                                        }
+                                        if (SUCCEEDED(frame->Initialize(props.Get()))) {
+                                            (void)frame->SetSize(static_cast<UINT>(gw), static_cast<UINT>(gh));
+                                            WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+                                            (void)frame->SetPixelFormat(&fmt);
+                                            (void)frame->WriteSource(wic_bmp.Get(), nullptr);
+                                            if (SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit())) {
+                                                STATSTG stg{};
+                                                if (SUCCEEDED(mem_stream->Stat(&stg, STATFLAG_NONAME)) &&
+                                                    stg.cbSize.QuadPart > 0) {
+                                                    const auto sz = static_cast<std::size_t>(stg.cbSize.QuadPart);
+                                                    std::vector<std::uint8_t> jpg_bytes(sz);
+                                                    const LARGE_INTEGER zero{};
+                                                    (void)mem_stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+                                                    ULONG cb_read = 0;
+                                                    if (SUCCEEDED(mem_stream->Read(
+                                                            jpg_bytes.data(), static_cast<ULONG>(sz), &cb_read)) &&
+                                                        cb_read > 0) {
+                                                        jpg_bytes.resize(cb_read);
+                                                        out_jpeg_base64 = core::AgentSeatModel::EncodeBase64(jpg_bytes);
                                                     }
                                                 }
                                             }
@@ -1727,26 +2040,37 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
                                 }
                             }
                         }
-                        SelectObject(mem_dc, old_bmp);
-                        DeleteObject(dib);
-                        DeleteDC(mem_dc);
-                        ReleaseDC(nullptr, screen_dc);
-                        return true;
                     }
+                    SelectObject(mem_dc, old_bmp);
+                    DeleteObject(dib);
+                    DeleteDC(mem_dc);
+                    ReleaseDC(nullptr, screen_dc);
+                    return true;
+                }
 
-                    // Multi-window desktop view: composite OpenGL client framebuffer into window client rect
-                    for (int row = 0; row < gh; ++row) {
-                        const int dy = cpt.y + row;
-                        if (dy < 0 || dy >= scr_h) continue;
-                        const std::uint32_t* srow = gl_px + static_cast<std::size_t>(row) * gw;
-                        std::uint32_t* drow = screen_px + static_cast<std::size_t>(dy) * scr_w;
-                        for (int col = 0; col < gw; ++col) {
-                            const int dx = cpt.x + col;
-                            if (dx < 0 || dx >= scr_w) continue;
-                            drow[dx] = srow[col] | 0xFF000000U;
-                        }
+                for (int row = 0; row < gh; ++row) {
+                    const int dy = cpt.y + row;
+                    if (dy < 0 || dy >= scr_h) continue;
+                    const std::uint32_t* srow = gl_px + static_cast<std::size_t>(row) * gw;
+                    std::uint32_t* drow = screen_px + static_cast<std::size_t>(dy) * scr_w;
+                    for (int col = 0; col < gw; ++col) {
+                        const int dx = cpt.x + col;
+                        if (dx < 0 || dx >= scr_w) continue;
+                        drow[dx] = srow[col] | 0xFF000000U;
                     }
                 }
+                any_meaningful_window = true;
+                pw_client_varied = true;
+            }
+        }
+
+        // Try WGC only when host session or before circuit-breaker trips in headless session
+        if (!pw_client_varied && (host_fallback_mode_ || wgc_fail_streak_ < 2)) {
+            if (TryCaptureWindowWgc(hwnd, screen_px, scr_w, scr_h, it->bounds_px.x, it->bounds_px.y)) {
+                wgc_fail_streak_ = 0;
+                any_meaningful_window = true;
+            } else {
+                ++wgc_fail_streak_;
             }
         }
     }
@@ -1756,6 +2080,23 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
     const std::size_t total_px = static_cast<std::size_t>(scr_w) * static_cast<std::size_t>(scr_h);
     for (std::size_t i = 0; i < total_px; ++i) {
         px[i] |= 0xFF000000U;
+    }
+
+    // Anti-clobber guard: never overwrite a valid rendered frame in PiP with a transient blank capture!
+    if (!windows.empty()) {
+        if (any_meaningful_window || HasVariedVisualContent(px, scr_w, scr_h, 0, 0, scr_w, scr_h)) {
+            last_valid_frame_bgra_.assign(px, px + total_px);
+            last_valid_w_ = scr_w;
+            last_valid_h_ = scr_h;
+        } else if (last_valid_w_ == scr_w &&
+                   last_valid_h_ == scr_h &&
+                   last_valid_frame_bgra_.size() == total_px) {
+            std::memcpy(px, last_valid_frame_bgra_.data(), total_px * sizeof(std::uint32_t));
+        }
+    } else {
+        last_valid_frame_bgra_.clear();
+        last_valid_w_ = 0;
+        last_valid_h_ = 0;
     }
 
     // Push clean un-annotated BGRA frame to PiP shared memory ring!
