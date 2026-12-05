@@ -23,6 +23,39 @@
 
 namespace {
 
+void SpawnLocalBrokerSeatGuard() noexcept {
+    wchar_t self_buf[MAX_PATH * 2]{};
+    const DWORD len = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
+    if (len == 0 || len >= std::size(self_buf)) {
+        return;
+    }
+    const std::filesystem::path guard_exe = std::filesystem::path(self_buf).parent_path() / L"IsoDeskGuard.exe";
+    std::error_code ec;
+    if (!std::filesystem::exists(guard_exe, ec)) {
+        return;
+    }
+    std::wstring cmd = L"\"" + guard_exe.wstring() + L"\" " + std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+    cmd_mut.push_back(L'\0');
+
+    STARTUPINFOW si{.cb = sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(
+            guard_exe.c_str(),
+            cmd_mut.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        if (pi.hThread != nullptr) CloseHandle(pi.hThread);
+        if (pi.hProcess != nullptr) CloseHandle(pi.hProcess);
+    }
+}
+
 bool TryAutoLaunchIsoDeskHost() noexcept {
     wchar_t self_buf[MAX_PATH * 2]{};
     const DWORD len = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
@@ -179,6 +212,7 @@ int wmain(int argc, wchar_t** argv) {
         if (force_headless) {
             if (!local_broker) {
                 peek::platform::MxcFfiRuntime::RecoverStaleAgentSeatOnStartup();
+                SpawnLocalBrokerSeatGuard();
                 local_broker = std::make_unique<peek::platform::AgentSeatBroker>();
             }
             return true;
@@ -186,20 +220,27 @@ int wmain(int argc, wchar_t** argv) {
         if (broker_pipe) {
             return true;
         }
-        broker_pipe = peek::platform::AgentIpc::ConnectPipeClient(broker_pipe_name, 400);
+        // If we already fell back to an active local_broker seat (mirrored by IsoDesk.exe via frame_ring.bin),
+        // keep using it so we never split-brain mid-session!
+        if (local_broker &&
+            local_broker->GetStatusSnapshot().state != peek::core::AgentSeatState::Stopped) {
+            return true;
+        }
+        broker_pipe = peek::platform::AgentIpc::ConnectPipeClient(broker_pipe_name, 450);
         if (broker_pipe) {
             return true;
         }
         // Auto-launch lightweight IsoDesk.exe tray + PiP companion host so live preview & HITL takeover work
         if (TryAutoLaunchIsoDeskHost()) {
-            broker_pipe = peek::platform::AgentIpc::ConnectPipeClient(broker_pipe_name, 3500);
+            broker_pipe = peek::platform::AgentIpc::ConnectPipeClient(broker_pipe_name, 4500);
             if (broker_pipe) {
                 return true;
             }
         }
-        // Fallback to pure headless embedded broker
+        // Fallback to embedded broker (IsoDesk.exe on WinSta0\Default still mirrors its frame_ring.bin live!)
         if (!local_broker) {
             peek::platform::MxcFfiRuntime::RecoverStaleAgentSeatOnStartup();
+            SpawnLocalBrokerSeatGuard();
             local_broker = std::make_unique<peek::platform::AgentSeatBroker>();
         }
         return true;

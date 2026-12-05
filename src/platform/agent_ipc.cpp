@@ -49,42 +49,66 @@ UniqueHandle AgentIpc::CreateSecurePipeServer(
     std::string_view extra_allowed_sid_utf8,
     DWORD max_instances) {
     const std::string owner_sid = QueryCurrentUserSidUtf8();
-    std::string sddl = "D:(A;;GA;;;SY)";
+    std::string dacl_sddl = "D:(A;;GA;;;SY)";
     if (owner_sid != "default") {
-        sddl += std::format("(A;;GA;;;{})", owner_sid);
+        dacl_sddl += std::format("(A;;GA;;;{})", owner_sid);
     } else {
-        sddl += "(A;;GA;;;OW)";
+        dacl_sddl += "(A;;GA;;;OW)";
     }
     if (!extra_allowed_sid_utf8.empty()) {
-        sddl += std::format("(A;;GRGW;;;{})", extra_allowed_sid_utf8);
+        dacl_sddl += std::format("(A;;GRGW;;;{})", extra_allowed_sid_utf8);
+    } else {
+        // Broker pipe on host desktop: allow Restricted Code (RC) and AppContainer (AC)
+        // sandboxes (e.g. OpenAI Codex / Claude CLI sandboxes) running on this machine to connect!
+        dacl_sddl += "(A;;GRGW;;;RC)(A;;GRGW;;;AC)";
     }
 
-    PSECURITY_DESCRIPTOR psd = nullptr;
-    const std::wstring wsddl = Utf8ToWide(sddl);
-    const BOOL sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        wsddl.c_str(),
-        SDDL_REVISION_1,
-        &psd,
-        nullptr);
+    auto try_create_with_sddl = [&](const std::string& full_sddl) -> HANDLE {
+        PSECURITY_DESCRIPTOR psd = nullptr;
+        const std::wstring wsddl = Utf8ToWide(full_sddl);
+        const BOOL sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wsddl.c_str(),
+            SDDL_REVISION_1,
+            &psd,
+            nullptr);
+        if (!sd_ok || psd == nullptr) {
+            return INVALID_HANDLE_VALUE;
+        }
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = psd;
+        sa.bInheritHandle = FALSE;
 
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = sd_ok ? psd : nullptr;
-    sa.bInheritHandle = FALSE;
-
-    const std::wstring wname(pipe_name);
-    HANDLE h = CreateNamedPipeW(
-        wname.c_str(),
-        PIPE_ACCESS_DUPLEX,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-        max_instances,
-        64 * 1024,
-        64 * 1024,
-        0,
-        sd_ok ? &sa : nullptr);
-
-    if (psd != nullptr) {
+        const std::wstring wname(pipe_name);
+        HANDLE hp = CreateNamedPipeW(
+            wname.c_str(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            max_instances,
+            64 * 1024,
+            64 * 1024,
+            0,
+            &sa);
         LocalFree(psd);
+        return hp;
+    };
+
+    // Lower pipe integrity floor to Low (LW) so Low-Integrity / AppContainer AI CLI sandboxes can open R/W.
+    HANDLE h = try_create_with_sddl(dacl_sddl + "S:(ML;;NW;;;LW)");
+    if (h == INVALID_HANDLE_VALUE) {
+        h = try_create_with_sddl(dacl_sddl);
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        const std::wstring wname(pipe_name);
+        h = CreateNamedPipeW(
+            wname.c_str(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            max_instances,
+            64 * 1024,
+            64 * 1024,
+            0,
+            nullptr);
     }
     if (h == INVALID_HANDLE_VALUE) {
         return {};

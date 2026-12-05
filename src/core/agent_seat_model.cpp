@@ -215,9 +215,8 @@ std::string AgentSeatModel::BuildIsolatedAppArgs(
 
     const std::string lower_exe = AsciiLower(executable_utf8);
     const std::string lower_args = AsciiLower(user_args_utf8);
-    if (lower_args.find("--user-data-dir") != std::string::npos) {
-        return std::string(user_args_utf8);
-    }
+    const bool has_custom_udd = (lower_args.find("--user-data-dir") != std::string::npos);
+    const bool has_custom_rdp = (lower_args.find("--remote-debugging-port") != std::string::npos);
 
     const bool is_chromium =
         lower_exe.ends_with("chrome.exe") ||
@@ -230,9 +229,17 @@ std::string AgentSeatModel::BuildIsolatedAppArgs(
     const bool is_vscode = lower_exe.ends_with("code.exe") || lower_exe == "code";
 
     if (is_chromium) {
-        std::string out = std::format(
-            "--user-data-dir=\"{}\\browser_profile\" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-fre --no-service-autorun --password-store=basic --no-sandbox --test-type --force-renderer-accessibility --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --start-maximized",
-            isolated_profile_dir_utf8);
+        std::string out;
+        if (!has_custom_udd) {
+            out += std::format("--user-data-dir=\"{}\\browser_profile\" ", isolated_profile_dir_utf8);
+        }
+        if (!has_custom_rdp) {
+            out += "--remote-debugging-port=0 ";
+        }
+        out += "--no-first-run --no-default-browser-check --disable-fre --no-service-autorun "
+               "--password-store=basic --no-sandbox --test-type --force-renderer-accessibility "
+               "--disable-direct-composition --disable-features=DirectComposition,CalculateNativeWinOcclusion "
+               "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --start-maximized";
         if (!user_args_utf8.empty()) {
             out.push_back(' ');
             out.append(user_args_utf8);
@@ -240,7 +247,14 @@ std::string AgentSeatModel::BuildIsolatedAppArgs(
         return out;
     }
     if (is_vscode) {
-        std::string out = std::format("--user-data-dir=\"{}\\vscode_profile\"", isolated_profile_dir_utf8);
+        std::string out;
+        if (!has_custom_udd) {
+            out += std::format("--user-data-dir=\"{}\\vscode_profile\" ", isolated_profile_dir_utf8);
+        }
+        if (!has_custom_rdp) {
+            out += "--remote-debugging-port=0 ";
+        }
+        out += "--disable-direct-composition --disable-features=DirectComposition,CalculateNativeWinOcclusion";
         if (!user_args_utf8.empty()) {
             out.push_back(' ');
             out.append(user_args_utf8);

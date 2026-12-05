@@ -48,7 +48,12 @@ int WINAPI wWinMain(
 
     {
         peek::platform::FileBackedFrameRing frame_ring;
-        (void)frame_ring.OpenOrCreate(ring_path, false);
+        if (!frame_ring.OpenOrCreate(ring_path, false)) {
+            // Retry briefly in case NTFS DACL propagation just completed
+            for (int r = 0; r < 10 && !frame_ring.OpenOrCreate(ring_path, false); ++r) {
+                Sleep(25);
+            }
+        }
 
         peek::platform::SeatWorkerEngine engine;
         (void)engine.Initialize(profile_dir_utf8, host_mode);

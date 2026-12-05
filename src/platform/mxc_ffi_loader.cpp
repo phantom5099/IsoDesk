@@ -683,7 +683,8 @@ void MxcFfiRuntime::PersistActiveSeatForFailSafe(
     std::string_view agent_sid,
     std::string_view exchange_dir_utf8,
     const std::vector<std::string>& mounted_dirs_utf8,
-    const std::vector<std::string>& ancestor_dirs_utf8) noexcept {
+    const std::vector<std::string>& ancestor_dirs_utf8,
+    std::uint32_t session_id) noexcept {
     try {
         std::vector<core::JsonValue> mounts;
         mounts.reserve(mounted_dirs_utf8.size());
@@ -696,6 +697,8 @@ void MxcFfiRuntime::PersistActiveSeatForFailSafe(
             ancestors.push_back(core::JsonValue::MakeString(a));
         }
         core::JsonValue obj = core::JsonValue::MakeObject({
+            {"owner_pid", core::JsonValue::MakeInt(static_cast<std::int64_t>(GetCurrentProcessId()))},
+            {"session_id", core::JsonValue::MakeInt(static_cast<std::int64_t>(session_id))},
             {"sandbox_id", core::JsonValue::MakeString(sandbox_id)},
             {"agent_sid", core::JsonValue::MakeString(agent_sid)},
             {"exchange_dir", core::JsonValue::MakeString(exchange_dir_utf8)},
@@ -710,9 +713,70 @@ void MxcFfiRuntime::PersistActiveSeatForFailSafe(
     }
 }
 
+namespace {
+
+bool IsOwnerProcessAlive(DWORD pid) noexcept {
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (h != nullptr) {
+        const bool alive = (WaitForSingleObject(h, 0) == WAIT_TIMEOUT);
+        CloseHandle(h);
+        return alive;
+    }
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
+        HANDLE hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hq != nullptr) {
+            DWORD code = 0;
+            const bool alive = GetExitCodeProcess(hq, &code) && code == STILL_ACTIVE;
+            CloseHandle(hq);
+            return alive;
+        }
+        return true;
+    }
+    return false;
+}
+
+DWORD ResolveSeatOwnerPid(const core::JsonValue& doc) noexcept {
+    const auto explicit_pid = static_cast<DWORD>(std::max<std::int64_t>(0, doc.GetInt("owner_pid", 0)));
+    if (explicit_pid != 0) {
+        return explicit_pid;
+    }
+    // Also support legacy active_agent_seat.bak files where exchange_dir ends with `seat_<pid>_<tick>`
+    const std::string ex = doc.GetString("exchange_dir");
+    if (const auto pos = ex.rfind("seat_"); pos != std::string::npos) {
+        const std::string rest = ex.substr(pos + 5U);
+        if (const auto us = rest.find('_'); us != std::string::npos && us > 0) {
+            const unsigned long parsed = std::strtoul(rest.substr(0, us).c_str(), nullptr, 10);
+            if (parsed > 0 && parsed <= 0xFFFFFFFFUL) {
+                return static_cast<DWORD>(parsed);
+            }
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
 void MxcFfiRuntime::ClearPersistedSeatFailSafe() noexcept {
     std::error_code ec;
-    std::filesystem::remove(GetActiveSeatBackupPath(), ec);
+    const auto bak = GetActiveSeatBackupPath();
+    if (!std::filesystem::exists(bak, ec)) {
+        return;
+    }
+    std::string content;
+    {
+        std::ifstream in(bak, std::ios::in);
+        std::getline(in, content);
+    }
+    if (const auto doc = core::McpProtocol::ParseJson(content); doc && doc->IsObject()) {
+        const DWORD owner_pid = ResolveSeatOwnerPid(*doc);
+        if (owner_pid != 0 && owner_pid != GetCurrentProcessId() && IsOwnerProcessAlive(owner_pid)) {
+            return;
+        }
+    }
+    std::filesystem::remove(bak, ec);
 }
 
 void MxcFfiRuntime::RecoverStaleAgentSeatOnStartup() noexcept {
@@ -729,6 +793,12 @@ void MxcFfiRuntime::RecoverStaleAgentSeatOnStartup() noexcept {
     }
     const auto doc = core::McpProtocol::ParseJson(content);
     if (doc && doc->IsObject()) {
+        const DWORD owner_pid = ResolveSeatOwnerPid(*doc);
+        if (owner_pid != 0 && owner_pid != GetCurrentProcessId() && IsOwnerProcessAlive(owner_pid)) {
+            // Another live broker currently owns this active seat — NEVER tear it down!
+            return;
+        }
+
         const std::string sandbox_id = doc->GetString("sandbox_id");
         const std::string agent_sid = doc->GetString("agent_sid");
         const std::string exchange_dir = doc->GetString("exchange_dir");
@@ -750,6 +820,42 @@ void MxcFfiRuntime::RecoverStaleAgentSeatOnStartup() noexcept {
         }
     }
     std::filesystem::remove(bak, ec);
+}
+
+bool MxcFfiRuntime::QueryLiveExternalSeat(ExternalSeatMirrorInfo& out_info) noexcept {
+    out_info = {};
+    std::error_code ec;
+    const auto bak = GetActiveSeatBackupPath();
+    if (!std::filesystem::exists(bak, ec)) {
+        return false;
+    }
+
+    std::string content;
+    {
+        std::ifstream in(bak, std::ios::in);
+        std::getline(in, content);
+    }
+    const auto doc = core::McpProtocol::ParseJson(content);
+    if (!doc || !doc->IsObject()) {
+        return false;
+    }
+
+    const DWORD owner_pid = ResolveSeatOwnerPid(*doc);
+    if (owner_pid == 0 || owner_pid == GetCurrentProcessId() || !IsOwnerProcessAlive(owner_pid)) {
+        return false;
+    }
+
+    const std::string exchange_dir = doc->GetString("exchange_dir");
+    if (exchange_dir.empty() || !std::filesystem::exists(Utf8ToWide(exchange_dir), ec)) {
+        return false;
+    }
+
+    out_info.owner_pid = owner_pid;
+    out_info.session_id = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->GetInt("session_id", 0)));
+    out_info.sandbox_id = doc->GetString("sandbox_id");
+    out_info.agent_sid = doc->GetString("agent_sid");
+    out_info.exchange_dir_utf8 = exchange_dir;
+    return true;
 }
 
 } // namespace peek::platform
