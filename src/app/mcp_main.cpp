@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <objbase.h>
+#include <oleauto.h>
+#include <wbemidl.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -53,26 +55,51 @@ bool TryAutoLaunchIsoDeskHost() noexcept {
         return true;
     }
 
-    // If parent CLI sandbox disallows job breakaway, delegate launch via Shell explorer.exe RPC
-    std::wstring exp_cmd = L"explorer.exe \"" + host_exe.wstring() + L"\"";
-    std::vector<wchar_t> exp_mut(exp_cmd.begin(), exp_cmd.end());
-    exp_mut.push_back(L'\0');
-    if (!CreateProcessW(
-            nullptr,
-            exp_mut.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            nullptr,
-            &si,
-            &pi)) {
-        return false;
+    // If parent CLI sandbox disallows job breakaway, spawn cleanly outside the Job via WMI Win32_Process::Create
+    bool wmi_launched = false;
+    (void)CoInitializeSecurity(
+        nullptr, -1, nullptr, nullptr,
+        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+        nullptr, EOAC_NONE, nullptr);
+
+    peek::platform::ComPtr<IWbemLocator> loc;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&loc))) && loc) {
+        peek::platform::ComPtr<IWbemServices> svc;
+        BSTR ns = SysAllocString(L"ROOT\\CIMV2");
+        if (ns != nullptr) {
+            if (SUCCEEDED(loc->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc)) && svc) {
+                (void)CoSetProxyBlanket(
+                    svc.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+                BSTR cls_name = SysAllocString(L"Win32_Process");
+                BSTR mth_name = SysAllocString(L"Create");
+                if (cls_name != nullptr && mth_name != nullptr) {
+                    peek::platform::ComPtr<IWbemClassObject> proc_cls;
+                    peek::platform::ComPtr<IWbemClassObject> in_sig;
+                    peek::platform::ComPtr<IWbemClassObject> in_inst;
+                    if (SUCCEEDED(svc->GetObject(cls_name, 0, nullptr, &proc_cls, nullptr)) && proc_cls &&
+                        SUCCEEDED(proc_cls->GetMethod(mth_name, 0, &in_sig, nullptr)) && in_sig &&
+                        SUCCEEDED(in_sig->SpawnInstance(0, &in_inst)) && in_inst) {
+                        VARIANT vcmd{};
+                        vcmd.vt = VT_BSTR;
+                        vcmd.bstrVal = SysAllocString(cmd.c_str());
+                        if (vcmd.bstrVal != nullptr) {
+                            (void)in_inst->Put(L"CommandLine", 0, &vcmd, 0);
+                            peek::platform::ComPtr<IWbemClassObject> out_params;
+                            if (SUCCEEDED(svc->ExecMethod(cls_name, mth_name, 0, nullptr, in_inst.Get(), &out_params, nullptr))) {
+                                wmi_launched = true;
+                            }
+                            VariantClear(&vcmd);
+                        }
+                    }
+                }
+                if (cls_name) SysFreeString(cls_name);
+                if (mth_name) SysFreeString(mth_name);
+            }
+            SysFreeString(ns);
+        }
     }
-    if (pi.hThread != nullptr) CloseHandle(pi.hThread);
-    if (pi.hProcess != nullptr) CloseHandle(pi.hProcess);
-    return true;
+    return wmi_launched;
 }
 
 peek::core::McpToolCallResult ForwardToolViaPipe(

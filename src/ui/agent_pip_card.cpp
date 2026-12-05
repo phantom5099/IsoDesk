@@ -394,7 +394,14 @@ void AgentPipCard::ShowCompact() {
     }
     PollSharedFrame();
     Render();
-    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd_,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void AgentPipCard::PopupForHumanHelp() {

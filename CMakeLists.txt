@@ -175,8 +175,10 @@ target_link_libraries(IsoDeskMcp PRIVATE
     iso_core
     advapi32
     ole32
+    oleaut32
     shell32
     user32
+    wbemuuid
 )
 peek_apply_compiler_settings(IsoDeskMcp)
 
