@@ -89,7 +89,7 @@ inline void PresentGlBackbuffer(HDC hdc) noexcept {
         if (old_pbo != 0) pfn_bind_buf(0x88EB /* GL_PIXEL_PACK_BUFFER */, 0);
     }
     if (pfn_bind_fbo != nullptr) {
-        glGetIntegerv(0x8CA8 /* GL_READ_FRAMEBUFFER_BINDING */, &old_fbo);
+        glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &old_fbo);
         if (old_fbo != 0) pfn_bind_fbo(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
     }
 
