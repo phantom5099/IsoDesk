@@ -311,6 +311,19 @@ int WINAPI wWinMain(
         }
     }
 
+    // Ensure IsoDesk UI host ONLY runs on the interactive user window station (WinSta0),
+    // never on an invisible background service window station!
+    HWINSTA winsta = GetProcessWindowStation();
+    if (winsta != nullptr) {
+        wchar_t ws_name[64]{};
+        DWORD needed = 0;
+        if (GetUserObjectInformationW(winsta, UOI_NAME, ws_name, sizeof(ws_name), &needed)) {
+            if (_wcsicmp(ws_name, L"WinSta0") != 0) {
+                return 0;
+            }
+        }
+    }
+
     SetUnhandledExceptionFilter(&CrashFailSafeFilter);
     std::atexit(&peek::platform::AgentSeatBroker::ShutdownGlobalFailSafe);
     (void)OleInitialize(nullptr);

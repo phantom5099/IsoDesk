@@ -178,7 +178,7 @@ target_link_libraries(IsoDeskMcp PRIVATE
     oleaut32
     shell32
     user32
-    wbemuuid
+    uuid
 )
 peek_apply_compiler_settings(IsoDeskMcp)
 

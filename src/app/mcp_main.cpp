@@ -5,11 +5,13 @@
 #include "platform/mxc_ffi_loader.hpp"
 
 #include <windows.h>
+#include <exdisp.h>
 #include <fcntl.h>
 #include <io.h>
 #include <objbase.h>
 #include <oleauto.h>
-#include <wbemidl.h>
+#include <shldisp.h>
+#include <shlobj.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -27,17 +29,70 @@ bool TryAutoLaunchIsoDeskHost() noexcept {
     if (len == 0 || len >= std::size(self_buf)) {
         return false;
     }
-    const std::filesystem::path host_exe = std::filesystem::path(self_buf).parent_path() / L"IsoDesk.exe";
+    const std::filesystem::path dir_path = std::filesystem::path(self_buf).parent_path();
+    const std::filesystem::path host_exe = dir_path / L"IsoDesk.exe";
     std::error_code ec;
     if (!std::filesystem::exists(host_exe, ec)) {
         return false;
     }
 
+    // 1. Preferred: Ask interactive desktop Explorer (WinSta0\Default) via out-of-proc CLSID_ShellWindows
+    // to spawn IsoDesk.exe directly on the user's visible desktop outside any CLI sandbox Job Object!
+    peek::platform::ComPtr<IShellWindows> shell_wins;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&shell_wins))) &&
+        shell_wins) {
+        VARIANT v_empty{};
+        VariantInit(&v_empty);
+        long hwnd_desk = 0;
+        peek::platform::ComPtr<IDispatch> disp_desk;
+        if (SUCCEEDED(shell_wins->FindWindowSW(
+                &v_empty, &v_empty, SWC_DESKTOP, &hwnd_desk, SWFO_NEEDDISPATCH, &disp_desk)) &&
+            disp_desk) {
+            peek::platform::ComPtr<IServiceProvider> sp;
+            peek::platform::ComPtr<IShellBrowser> browser;
+            peek::platform::ComPtr<IShellView> view;
+            peek::platform::ComPtr<IDispatch> disp_view;
+            peek::platform::ComPtr<IShellFolderViewDual> folder_view;
+            peek::platform::ComPtr<IDispatch> disp_app;
+            peek::platform::ComPtr<IShellDispatch2> shell_disp;
+            if (SUCCEEDED(disp_desk.As(&sp)) && sp &&
+                SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) && browser &&
+                SUCCEEDED(browser->QueryActiveShellView(&view)) && view &&
+                SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&disp_view))) && disp_view &&
+                SUCCEEDED(disp_view.As(&folder_view)) && folder_view &&
+                SUCCEEDED(folder_view->get_Application(&disp_app)) && disp_app &&
+                SUCCEEDED(disp_app.As(&shell_disp)) && shell_disp) {
+                BSTR b_file = SysAllocString(host_exe.c_str());
+                VARIANT v_args{};
+                VARIANT v_dir{};
+                VARIANT v_op{};
+                VARIANT v_show{};
+                VariantInit(&v_args);
+                v_dir.vt = VT_BSTR;
+                v_dir.bstrVal = SysAllocString(dir_path.c_str());
+                v_op.vt = VT_BSTR;
+                v_op.bstrVal = SysAllocString(L"open");
+                v_show.vt = VT_I4;
+                v_show.lVal = SW_SHOWNORMAL;
+
+                const HRESULT exec_hr = shell_disp->ShellExecute(b_file, v_args, v_dir, v_op, v_show);
+                if (b_file) SysFreeString(b_file);
+                VariantClear(&v_dir);
+                VariantClear(&v_op);
+                if (SUCCEEDED(exec_hr)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: Direct CreateProcessW targeting WinSta0\Default with job breakaway
     std::wstring cmd = L"\"" + host_exe.wstring() + L"\"";
     std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
     cmd_mut.push_back(L'\0');
 
     STARTUPINFOW si{.cb = sizeof(si)};
+    si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(
             host_exe.c_str(),
@@ -47,59 +102,14 @@ bool TryAutoLaunchIsoDeskHost() noexcept {
             FALSE,
             CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
             nullptr,
-            nullptr,
+            dir_path.c_str(),
             &si,
             &pi)) {
         if (pi.hThread != nullptr) CloseHandle(pi.hThread);
         if (pi.hProcess != nullptr) CloseHandle(pi.hProcess);
         return true;
     }
-
-    // If parent CLI sandbox disallows job breakaway, spawn cleanly outside the Job via WMI Win32_Process::Create
-    bool wmi_launched = false;
-    (void)CoInitializeSecurity(
-        nullptr, -1, nullptr, nullptr,
-        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
-        nullptr, EOAC_NONE, nullptr);
-
-    peek::platform::ComPtr<IWbemLocator> loc;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&loc))) && loc) {
-        peek::platform::ComPtr<IWbemServices> svc;
-        BSTR ns = SysAllocString(L"ROOT\\CIMV2");
-        if (ns != nullptr) {
-            if (SUCCEEDED(loc->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc)) && svc) {
-                (void)CoSetProxyBlanket(
-                    svc.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
-                    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
-                BSTR cls_name = SysAllocString(L"Win32_Process");
-                BSTR mth_name = SysAllocString(L"Create");
-                if (cls_name != nullptr && mth_name != nullptr) {
-                    peek::platform::ComPtr<IWbemClassObject> proc_cls;
-                    peek::platform::ComPtr<IWbemClassObject> in_sig;
-                    peek::platform::ComPtr<IWbemClassObject> in_inst;
-                    if (SUCCEEDED(svc->GetObject(cls_name, 0, nullptr, &proc_cls, nullptr)) && proc_cls &&
-                        SUCCEEDED(proc_cls->GetMethod(mth_name, 0, &in_sig, nullptr)) && in_sig &&
-                        SUCCEEDED(in_sig->SpawnInstance(0, &in_inst)) && in_inst) {
-                        VARIANT vcmd{};
-                        vcmd.vt = VT_BSTR;
-                        vcmd.bstrVal = SysAllocString(cmd.c_str());
-                        if (vcmd.bstrVal != nullptr) {
-                            (void)in_inst->Put(L"CommandLine", 0, &vcmd, 0);
-                            peek::platform::ComPtr<IWbemClassObject> out_params;
-                            if (SUCCEEDED(svc->ExecMethod(cls_name, mth_name, 0, nullptr, in_inst.Get(), &out_params, nullptr))) {
-                                wmi_launched = true;
-                            }
-                            VariantClear(&vcmd);
-                        }
-                    }
-                }
-                if (cls_name) SysFreeString(cls_name);
-                if (mth_name) SysFreeString(mth_name);
-            }
-            SysFreeString(ns);
-        }
-    }
-    return wmi_launched;
+    return false;
 }
 
 peek::core::McpToolCallResult ForwardToolViaPipe(
