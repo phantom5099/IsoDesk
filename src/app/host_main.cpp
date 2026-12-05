@@ -32,6 +32,7 @@ constexpr UINT_PTR kCmdTogglePip = 1001;
 constexpr UINT_PTR kCmdExpandTakeover = 1002;
 constexpr UINT_PTR kCmdReleaseSeat = 1003;
 constexpr UINT_PTR kCmdExitHost = 1004;
+constexpr UINT_PTR kCmdTogglePauseAi = 1005;
 
 std::wstring GetIsoDeskAppDataDir() {
     PWSTR raw = nullptr;
@@ -247,7 +248,12 @@ private:
             menu,
             MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
             kCmdExpandTakeover,
-            L"展开人工接管大窗");
+            L"放大查看 / 操作窗口");
+        AppendMenuW(
+            menu,
+            MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
+            kCmdTogglePauseAi,
+            broker_.IsAiPausedByHuman() ? L"▶ 恢复 AI 自动操作" : L"⏸ 暂停 AI 操作（人工独占）");
         AppendMenuW(
             menu,
             MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
@@ -274,6 +280,9 @@ private:
             pip_.ToggleVisible();
         } else if (cmd == kCmdExpandTakeover) {
             pip_.PopupForHumanHelp();
+        } else if (cmd == kCmdTogglePauseAi) {
+            broker_.SetAiPausedByHuman(!broker_.IsAiPausedByHuman());
+            pip_.OnBrokerStateUpdated();
         } else if (cmd == kCmdReleaseSeat) {
             pip_.Hide();
             broker_.ReleaseSeatAsync();

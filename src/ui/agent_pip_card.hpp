@@ -58,15 +58,16 @@ private:
     render::FrostedGlassWindow surface_;
     platform::ComPtr<IDWriteTextFormat> title_fmt_;
     platform::ComPtr<IDWriteTextFormat> title_compact_fmt_;
-    platform::ComPtr<IDWriteTextFormat> body_fmt_;
     platform::ComPtr<IDWriteTextFormat> btn_fmt_;
     platform::ComPtr<IDWriteTextFormat> btn_compact_fmt_;
     platform::ComPtr<ID2D1Bitmap1> frame_bmp_;
 
     bool visible_{false};
     bool expanded_{false};
+    bool mouse_inside_{false};
     bool poll_timer_active_{false};
     bool dragging_window_{false};
+    bool drag_has_moved_{false};
     POINT drag_start_cursor_{};
     POINT drag_start_wnd_pos_{};
     bool custom_compact_pos_{false};
@@ -75,14 +76,12 @@ private:
     std::uint32_t auto_shown_session_id_{0};
     bool minimized_by_user_{false};
 
-    core::DipSize card_size_dip_{208.0f, 148.0f};
-    core::DipRect viewport_rect_dip_{};
-    core::DipRect fitted_frame_dip_{};
+    core::DipSize card_size_dip_{220.0f, 165.0f};
     core::DipRect btn_expand_dip_{};
-    core::DipRect btn_resume_ai_dip_{};
+    core::DipRect btn_pause_or_resume_dip_{};
     core::DipRect btn_stop_seat_dip_{};
     core::DipRect btn_minimize_dip_{};
-    int hovered_btn_{0}; // 0=none, 1=expand, 2=resume_ai, 3=stop, 4=minimize
+    int hovered_btn_{0}; // 0=none, 1=expand, 2=pause_or_resume, 3=stop, 4=minimize
 
     std::uint64_t seen_frame_seq_{0};
     std::uint32_t frame_w_{0};
@@ -92,7 +91,6 @@ private:
     std::uint64_t seen_action_seq_{0};
     core::PxPoint last_action_px_{-1, -1};
     float ripple_progress_{1.0f};
-    float pulse_phase_{0.0f};
     core::Spring1D pop_spring_{1.0f, {420.0f, 30.0f}};
 };
 

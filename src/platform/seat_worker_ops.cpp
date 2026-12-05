@@ -747,14 +747,13 @@ struct ScopedWinHttp {
 };
 
 bool TryCaptureChromiumCdpIntoScreen(
+    HWND browser_hwnd,
     IWICImagingFactory* wic,
     std::string_view profile_dir_utf8,
-    HDC mem_dc,
     std::uint32_t* dst_screen_bgra,
     int scr_w,
     int scr_h,
-    const core::PxRect& win_bounds,
-    std::string_view fallback_title_utf8) noexcept {
+    RECT& out_doc_rect) noexcept {
     if (wic == nullptr || dst_screen_bgra == nullptr || profile_dir_utf8.empty()) {
         return false;
     }
@@ -821,16 +820,12 @@ bool TryCaptureChromiumCdpIntoScreen(
         }
 
         std::string ws_url;
-        std::string page_title;
-        std::string page_url;
         for (const auto& entry : list_doc->arr_val) {
             if (entry.GetString("type") == "page") {
                 const std::string u = entry.GetString("url");
                 const std::string wsu = entry.GetString("webSocketDebuggerUrl");
                 if (!wsu.empty() && !u.starts_with("devtools://")) {
                     ws_url = wsu;
-                    page_title = entry.GetString("title");
-                    page_url = u;
                     break;
                 }
             }
@@ -910,40 +905,25 @@ bool TryCaptureChromiumCdpIntoScreen(
             return false;
         }
 
-        // 3. Paint sleek dark browser chrome header + scaled BGRA webpage content into mem_dc / dst_screen_bgra!
-        const int wx = std::clamp(win_bounds.x, 0, scr_w - 16);
-        const int wy = std::clamp(win_bounds.y, 0, scr_h - 16);
-        const int ww = std::clamp(win_bounds.width, 64, scr_w - wx);
-        const int wh = std::clamp(win_bounds.height, 96, scr_h - wy);
-        const int chrome_h = std::min(80, wh / 3);
-
-        if (mem_dc != nullptr) {
-            RECT hdr_rc{wx, wy, wx + ww, wy + chrome_h};
-            HBRUSH hdr_bg = CreateSolidBrush(RGB(32, 35, 42));
-            FillRect(mem_dc, &hdr_rc, hdr_bg);
-            DeleteObject(hdr_bg);
-
-            RECT url_rc{wx + 92, wy + 44, wx + ww - 24, wy + chrome_h - 6};
-            HBRUSH url_bg = CreateSolidBrush(RGB(20, 22, 28));
-            FillRect(mem_dc, &url_rc, url_bg);
-            DeleteObject(url_bg);
-
-            SetBkMode(mem_dc, TRANSPARENT);
-            SetTextColor(mem_dc, RGB(238, 242, 248));
-            const std::wstring wtitle = Utf8ToWide(page_title.empty() ? fallback_title_utf8 : page_title);
-            RECT tab_rc{wx + 16, wy + 8, wx + ww - 90, wy + 38};
-            DrawTextW(mem_dc, wtitle.c_str(), -1, &tab_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            SetTextColor(mem_dc, RGB(150, 205, 255));
-            const std::wstring wurl = Utf8ToWide(page_url);
-            RECT url_txt_rc{url_rc.left + 10, url_rc.top, url_rc.right - 8, url_rc.bottom};
-            DrawTextW(mem_dc, wurl.c_str(), -1, &url_txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // 3. Locate actual Blink render widget screen bounds for exact human input mapping,
+        // and render the webpage 100% full-bleed edge-to-edge across (0, 0, scr_w, scr_h) with ZERO black bars!
+        RECT doc_rc{0, 79, scr_w, scr_h};
+        if (browser_hwnd != nullptr && IsWindow(browser_hwnd)) {
+            HWND rwh = FindWindowExW(browser_hwnd, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr);
+            RECT rrc{};
+            if (rwh != nullptr && GetWindowRect(rwh, &rrc) &&
+                (rrc.right - rrc.left) > 64 && (rrc.bottom - rrc.top) > 64) {
+                doc_rc = rrc;
+            } else if (GetWindowRect(browser_hwnd, &rrc) && (rrc.bottom - rrc.top) > 120) {
+                doc_rc = {rrc.left, rrc.top + 79, rrc.right, rrc.bottom};
+            }
         }
+        out_doc_rect = doc_rc;
 
-        const int content_x = wx + 8;
-        const int content_y = wy + chrome_h;
-        const int content_w = std::max(16, ww - 16);
-        const int content_h = std::max(16, wh - chrome_h - 8);
+        const int content_x = 0;
+        const int content_y = 0;
+        const int content_w = std::max(16, scr_w);
+        const int content_h = std::max(16, scr_h);
 
         ComPtr<IStream> stream;
         if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) {
@@ -1061,6 +1041,7 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
     // Composite top-level seat windows in back-to-front Z-order:
     // 1) PrintWindow(PW_RENDERFULLCONTENT) -> PrintWindow(0), ONLY blitting if non-black (never clobbering screen_dc with black!)
     // 2) Windows.Graphics.Capture (CreateForWindow) fallback if both PrintWindow and screen_dc are black (e.g. DComp in headless session)
+    active_cdp_doc_rect_ = {0, 0, 0, 0};
     auto* screen_px = static_cast<std::uint32_t*>(dib_bits);
     for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
         HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(it->hwnd_id));
@@ -1117,15 +1098,17 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
         if (!HasNonBlackRegion(screen_px, scr_w, scr_h, cin_x, cin_y, cin_w, cin_h)) {
             bool captured = TryCaptureWindowWgc(hwnd, screen_px, scr_w, scr_h, it->bounds_px.x, it->bounds_px.y);
             if (!captured && it->class_utf8 == "Chrome_WidgetWin_1") {
-                (void)TryCaptureChromiumCdpIntoScreen(
-                    wic_.Get(),
-                    profile_dir_utf8_,
-                    mem_dc,
-                    screen_px,
-                    scr_w,
-                    scr_h,
-                    it->bounds_px,
-                    it->title_utf8);
+                RECT doc_rc{};
+                if (TryCaptureChromiumCdpIntoScreen(
+                        hwnd,
+                        wic_.Get(),
+                        profile_dir_utf8_,
+                        screen_px,
+                        scr_w,
+                        scr_h,
+                        doc_rc)) {
+                    active_cdp_doc_rect_ = doc_rc;
+                }
             }
         }
     }
@@ -1575,8 +1558,23 @@ core::JsonValue SeatWorkerEngine::HandleInput(
     const core::JsonValue& req,
     FileBackedFrameRing& frame_ring) {
     const std::string action = req.GetString("action", "click");
-    const int x = static_cast<int>(req.GetInt("x", 0));
-    const int y = static_cast<int>(req.GetInt("y", 0));
+    int x = static_cast<int>(req.GetInt("x", 0));
+    int y = static_cast<int>(req.GetInt("y", 0));
+
+    // Map full-bleed PiP client coordinates into Chromium's actual RootWebArea screen rect when active
+    const bool from_pip = req.GetBool("from_human_pip", false);
+    if (from_pip &&
+        active_cdp_doc_rect_.right > active_cdp_doc_rect_.left &&
+        active_cdp_doc_rect_.bottom > active_cdp_doc_rect_.top) {
+        const int scr_w = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+        const int scr_h = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+        const double ux = static_cast<double>(x) / static_cast<double>(scr_w);
+        const double uy = static_cast<double>(y) / static_cast<double>(scr_h);
+        x = active_cdp_doc_rect_.left +
+            static_cast<int>(std::round(ux * (active_cdp_doc_rect_.right - active_cdp_doc_rect_.left)));
+        y = active_cdp_doc_rect_.top +
+            static_cast<int>(std::round(uy * (active_cdp_doc_rect_.bottom - active_cdp_doc_rect_.top)));
+    }
 
     if (action == "click" || action == "double_click" || action == "right_click" || action == "move") {
         DispatchClientMousePoint(x, y, action, 0, frame_ring);

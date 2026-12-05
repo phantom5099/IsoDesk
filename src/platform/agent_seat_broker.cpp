@@ -70,6 +70,7 @@ void AgentSeatBroker::StopServer() noexcept {
         std::scoped_lock hlk(human_mutex_);
         human_cancelled_ = true;
         awaiting_human_ = false;
+        ai_paused_by_human_ = false;
     }
     human_cv_.notify_all();
 
@@ -598,6 +599,16 @@ core::McpToolCallResult AgentSeatBroker::HandleToolCall(
         return out;
     }
 
+    // If human clicked "Pause AI" on the PiP window, genuinely block AI tool execution until resumed!
+    {
+        std::unique_lock hlk(human_mutex_);
+        if (ai_paused_by_human_) {
+            human_cv_.wait(hlk, [&]() {
+                return !ai_paused_by_human_ || !running_.load(std::memory_order_acquire);
+            });
+        }
+    }
+
     // Forward standard tools (`desktop_launch_app`, `desktop_observe`, `desktop_act_element`, `desktop_input`)
     std::scoped_lock lk(worker_rpc_mutex_);
     if (auto st = EnsureSeatLocked("auto", {}); !st) {
@@ -635,7 +646,7 @@ core::McpToolCallResult AgentSeatBroker::HandleToolCall(
     {
         std::scoped_lock slk(status_mutex_);
         if (status_.state == core::AgentSeatState::AgentActive) {
-            status_.state = core::AgentSeatState::Idle;
+            status_.state = IsAiPausedByHuman() ? core::AgentSeatState::HumanTakeover : core::AgentSeatState::Idle;
         }
     }
     NotifyUi();
@@ -653,20 +664,34 @@ core::McpToolCallResult AgentSeatBroker::HandleToolCall(
     return out;
 }
 
-void AgentSeatBroker::SetHumanTakeoverActive(bool active) noexcept {
+void AgentSeatBroker::SetPipStreamingActive(bool active) noexcept {
+    frame_ring_.SetPipStreamingRequested(active);
+}
+
+void AgentSeatBroker::SetAiPausedByHuman(bool paused) noexcept {
+    {
+        std::scoped_lock hlk(human_mutex_);
+        ai_paused_by_human_ = paused;
+    }
+    human_cv_.notify_all();
     {
         std::scoped_lock slk(status_mutex_);
-        if (status_.state == core::AgentSeatState::Stopped) {
-            return;
-        }
-        if (active) {
-            status_.state = core::AgentSeatState::HumanTakeover;
-        } else if (status_.state == core::AgentSeatState::HumanTakeover) {
-            status_.state = awaiting_human_ ? core::AgentSeatState::AwaitingHuman : core::AgentSeatState::Idle;
+        if (status_.state != core::AgentSeatState::Stopped &&
+            status_.state != core::AgentSeatState::AwaitingHuman) {
+            status_.state = paused ? core::AgentSeatState::HumanTakeover : core::AgentSeatState::Idle;
         }
     }
-    frame_ring_.SetPipStreamingRequested(active);
     NotifyUi();
+}
+
+bool AgentSeatBroker::IsAiPausedByHuman() const noexcept {
+    std::scoped_lock hlk(human_mutex_);
+    return ai_paused_by_human_;
+}
+
+bool AgentSeatBroker::IsAwaitingHumanHelp() const noexcept {
+    std::scoped_lock hlk(human_mutex_);
+    return awaiting_human_;
 }
 
 void AgentSeatBroker::CompleteHumanHelp(bool cancelled) noexcept {
@@ -678,6 +703,7 @@ void AgentSeatBroker::CompleteHumanHelp(bool cancelled) noexcept {
             human_completed_ = true;
         }
         awaiting_human_ = false;
+        ai_paused_by_human_ = false;
     }
     human_cv_.notify_all();
     {
@@ -694,6 +720,7 @@ void AgentSeatBroker::CompleteHumanHelp(bool cancelled) noexcept {
 void AgentSeatBroker::ForwardHumanInputAsync(const core::JsonValue& input_cmd) {
     core::JsonValue copy = input_cmd;
     copy.SetField("op", core::JsonValue::MakeString("input"));
+    copy.SetField("from_human_pip", core::JsonValue::MakeBool(true));
     copy.SetField("refresh_after", core::JsonValue::MakeBool(true));
     std::thread([this, req = std::move(copy)]() {
         std::scoped_lock lk(worker_rpc_mutex_);

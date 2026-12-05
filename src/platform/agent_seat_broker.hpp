@@ -41,8 +41,11 @@ public:
     [[nodiscard]] FileBackedFrameRing& FrameRing() noexcept { return frame_ring_; }
     [[nodiscard]] const FileBackedFrameRing& FrameRing() const noexcept { return frame_ring_; }
 
-    // Human-in-the-Loop controls invoked from AgentPipCard UI
-    void SetHumanTakeoverActive(bool active) noexcept;
+    // Human-in-the-Loop & PiP controls invoked from AgentPipCard UI
+    void SetPipStreamingActive(bool active) noexcept;
+    void SetAiPausedByHuman(bool paused) noexcept;
+    [[nodiscard]] bool IsAiPausedByHuman() const noexcept;
+    [[nodiscard]] bool IsAwaitingHumanHelp() const noexcept;
     void CompleteHumanHelp(bool cancelled = false) noexcept;
     void ForwardHumanInputAsync(const core::JsonValue& input_cmd);
     void RequestImmediateFrameRefreshAsync();
@@ -82,9 +85,10 @@ private:
     std::vector<std::string> granted_mount_dirs_;
     bool seat_live_{false};
 
-    std::mutex human_mutex_;
+    mutable std::mutex human_mutex_;
     std::condition_variable human_cv_;
     bool awaiting_human_{false};
+    bool ai_paused_by_human_{false};
     bool human_completed_{false};
     bool human_cancelled_{false};
 };

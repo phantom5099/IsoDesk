@@ -85,6 +85,7 @@ private:
     UniqueHandle job_handle_;
     mutable std::unordered_set<DWORD> tracked_pids_;
     HWND last_seat_root_hwnd_{nullptr};
+    RECT active_cdp_doc_rect_{0, 0, 0, 0};
 
     ComPtr<IUIAutomation> uia_;
     ComPtr<IWICImagingFactory> wic_;

@@ -231,7 +231,7 @@ std::string AgentSeatModel::BuildIsolatedAppArgs(
 
     if (is_chromium) {
         std::string out = std::format(
-            "--user-data-dir=\"{}\\browser_profile\" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-fre --no-service-autorun --password-store=basic --no-sandbox --test-type --force-renderer-accessibility --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --window-position=8,8 --window-size=1008,748",
+            "--user-data-dir=\"{}\\browser_profile\" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-fre --no-service-autorun --password-store=basic --no-sandbox --test-type --force-renderer-accessibility --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --start-maximized",
             isolated_profile_dir_utf8);
         if (!user_args_utf8.empty()) {
             out.push_back(' ');
