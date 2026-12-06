@@ -1,19 +1,20 @@
 #pragma once
 
-#include "core/agent_seat_model.hpp"
 #include "core/error.hpp"
 #include "core/spring.hpp"
 #include "core/types.hpp"
-#include "platform/agent_seat_broker.hpp"
 #include "render/frosted_surface.hpp"
 #include "render/graphics_device.hpp"
+#include "ui/pip_controller.hpp"
+#include "ui/pip_painter.hpp"
+#include "win32/win32_raii.hpp"
 
 #include <windows.h>
 
 #include <cstdint>
 #include <vector>
 
-namespace peek::ui {
+namespace isodesk::ui {
 
 class AgentPipCard {
 public:
@@ -26,13 +27,12 @@ public:
     [[nodiscard]] core::Status Create(
         HINSTANCE instance,
         render::GraphicsDevice& gfx,
-        platform::AgentSeatBroker& broker);
+        PipController& controller);
 
     void ToggleVisible();
     void ShowCompact();
     void PopupForHumanHelp();
     void Hide() noexcept;
-    void HideImmediateForPanic() noexcept;
 
     void OnBrokerStateUpdated();
     bool TickAnimation(float dt_seconds);
@@ -44,7 +44,6 @@ private:
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept;
 
-    [[nodiscard]] core::Status EnsureTextFormats();
     void ApplyLayoutGeometry(bool expand_mode);
     void PollSharedFrame();
     void Render();
@@ -52,15 +51,12 @@ private:
 
     HINSTANCE instance_{nullptr};
     render::GraphicsDevice* gfx_{nullptr};
-    platform::AgentSeatBroker* broker_{nullptr};
+    PipController* controller_{nullptr};
 
     HWND hwnd_{nullptr};
     render::FrostedGlassWindow surface_;
-    platform::ComPtr<IDWriteTextFormat> title_fmt_;
-    platform::ComPtr<IDWriteTextFormat> title_compact_fmt_;
-    platform::ComPtr<IDWriteTextFormat> btn_fmt_;
-    platform::ComPtr<IDWriteTextFormat> btn_compact_fmt_;
-    platform::ComPtr<ID2D1Bitmap1> frame_bmp_;
+    PipPainter painter_;
+    win32::ComPtr<ID2D1Bitmap1> frame_bmp_;
 
     bool visible_{false};
     bool expanded_{false};
@@ -81,7 +77,7 @@ private:
     core::DipRect btn_pause_or_resume_dip_{};
     core::DipRect btn_stop_seat_dip_{};
     core::DipRect btn_minimize_dip_{};
-    int hovered_btn_{0}; // 0=none, 1=expand, 2=pause_or_resume, 3=stop, 4=minimize
+    int hovered_btn_{0};
 
     std::uint64_t seen_frame_seq_{0};
     std::uint32_t frame_w_{0};
@@ -94,4 +90,4 @@ private:
     core::Spring1D pop_spring_{1.0f, {420.0f, 30.0f}};
 };
 
-} // namespace peek::ui
+} // namespace isodesk::ui

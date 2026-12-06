@@ -31,7 +31,7 @@
       "binaryDir": "${sourceDir}/build/debug-asan",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "PEEK_ENABLE_ASAN": "ON"
+        "ISODESK_ENABLE_ASAN": "ON"
       }
     },
     {

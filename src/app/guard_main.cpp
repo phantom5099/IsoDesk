@@ -1,11 +1,11 @@
-#include "platform/mxc_ffi_loader.hpp"
-#include "platform/win32_raii.hpp"
+#include "host/acl_ledger.hpp"
+#include "win32/win32_raii.hpp"
 
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
 
-#include <cstdlib>
+#include <cwchar>
 
 int WINAPI wWinMain(
     _In_ HINSTANCE /*instance*/,
@@ -13,25 +13,22 @@ int WINAPI wWinMain(
     _In_ PWSTR /*cmd_line*/,
     _In_ int /*cmd_show*/) {
     int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    isodesk::win32::UniqueLocalMem<LPWSTR> argv_guard(CommandLineToArgvW(GetCommandLineW(), &argc));
     DWORD parent_pid = 0;
-    if (argv != nullptr) {
-        if (argc >= 2) {
-            parent_pid = static_cast<DWORD>(std::wcstoul(argv[1], nullptr, 10));
-        }
-        LocalFree(argv);
+    if (argv_guard && argc >= 2) {
+        parent_pid = static_cast<DWORD>(std::wcstoul(argv_guard.get()[1], nullptr, 10));
     }
+    argv_guard.reset();
     if (parent_pid == 0) {
         return 0;
     }
 
-    peek::platform::UniqueHandle parent_proc(OpenProcess(SYNCHRONIZE, FALSE, parent_pid));
+    isodesk::win32::UniqueHandle parent_proc(OpenProcess(SYNCHRONIZE, FALSE, parent_pid));
     if (parent_proc) {
         (void)WaitForSingleObject(parent_proc.get(), INFINITE);
     }
 
-    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    peek::platform::MxcFfiRuntime::RecoverStaleAgentSeatOnStartup();
-    CoUninitialize();
+    isodesk::win32::ScopedCoInit coinit(COINIT_MULTITHREADED);
+    isodesk::host::AclLedger::RecoverStaleAgentSeatOnStartup();
     return 0;
 }

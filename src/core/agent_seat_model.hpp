@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace peek::core {
+namespace isodesk::core {
 
 struct RawUiaNode {
     std::uint64_t runtime_handle{0};
@@ -26,7 +26,7 @@ struct RawUiaNode {
 };
 
 struct AnchoredUiaElement {
-    std::uint32_t anchor_id{0}; // 1-based [#1], [#2], ...
+    std::uint32_t anchor_id{0};
     std::uint64_t runtime_handle{0};
     int depth{0};
     std::string control_type;
@@ -73,24 +73,11 @@ public:
     [[nodiscard]] static std::string_view StateLabelZh(AgentSeatState state) noexcept;
     [[nodiscard]] static std::string_view BackendName(AgentBackendKind backend) noexcept;
 
-    // Filters decorative / offscreen / zero-area UIA nodes and assigns deterministic 1-based [#id] anchors.
     [[nodiscard]] static std::vector<AnchoredUiaElement> PruneAndAnchorUiaTree(
         std::span<const RawUiaNode> raw_nodes,
         std::size_t max_elements = 120);
 
-    // Formats a compact, token-efficient textual observation for LLM consumption.
     [[nodiscard]] static std::string FormatObservationReport(const AgentObservation& obs);
-
-    // Injects isolated `--user-data-dir` flags for Chromium/Electron/VS Code to prevent single-instance lock collisions.
-    [[nodiscard]] static std::string BuildIsolatedAppArgs(
-        std::string_view executable_utf8,
-        std::string_view user_args_utf8,
-        std::string_view isolated_profile_dir_utf8,
-        bool isolate_profile);
-
-    // Standard RFC 4648 Base64 codec for embedding WIC JPEG/PNG screenshots in MCP responses.
-    [[nodiscard]] static std::string EncodeBase64(std::span<const std::uint8_t> data);
-    [[nodiscard]] static std::vector<std::uint8_t> DecodeBase64(std::string_view base64);
 };
 
-} // namespace peek::core
+} // namespace isodesk::core

@@ -1,4 +1,4 @@
-function(peek_apply_compiler_settings target_name)
+function(isodesk_apply_compiler_settings target_name)
     if(MSVC)
         target_compile_options(${target_name} PRIVATE
             /std:c++23preview
@@ -18,7 +18,7 @@ function(peek_apply_compiler_settings target_name)
             WIN32_LEAN_AND_MEAN
             _WIN32_WINNT=0x0A00
         )
-        if(PEEK_ENABLE_ASAN)
+        if(ISODESK_ENABLE_ASAN)
             target_compile_options(${target_name} PRIVATE /fsanitize=address)
         endif()
     endif()

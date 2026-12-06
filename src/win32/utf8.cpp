@@ -1,8 +1,10 @@
-#include "platform/encoding.hpp"
+#include "win32/utf8.hpp"
 
 #include <windows.h>
 
-namespace peek::platform {
+#include <iterator>
+
+namespace isodesk::win32 {
 
 std::wstring Utf8ToWide(std::string_view utf8) {
     if (utf8.empty()) {
@@ -58,4 +60,13 @@ std::string WideToUtf8(std::wstring_view wide) {
     return result;
 }
 
-} // namespace peek::platform
+std::filesystem::path ResolveSiblingPath(std::wstring_view filename) {
+    wchar_t self_buf[MAX_PATH * 2]{};
+    const DWORD len = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
+    if (len == 0 || len >= std::size(self_buf)) {
+        return std::filesystem::path(filename);
+    }
+    return std::filesystem::path(self_buf).parent_path() / filename;
+}
+
+} // namespace isodesk::win32
