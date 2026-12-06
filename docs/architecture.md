@@ -49,13 +49,15 @@ Windows 按 **Session（会话空间）** 隔离 `win32k` 实例：
 - 当从受限 CLI 沙盒启动时，`IsoDeskMcp.exe` 会优先通过 `CLSID_ShellWindows` 委托交互桌面的 `explorer.exe` 在 `WinSta0\Default` 拉起 `IsoDesk.exe` 宿主，确保小窗正常显示在用户屏幕上。
 - 即使在极端环境下 `IsoDeskMcp.exe` 降级为进程内无头 `local_broker`，`IsoDesk.exe` 也会通过监听 `%LOCALAPPDATA%\IsoDesk\active_agent_seat.bak` 中的活跃 `owner_pid` 自动以镜像模式挂载对应的 `frame_ring.bin`，彻底避免跨进程“脑裂”。
 
-### 2. 五层单向 C++23 代码架构
+### 2. 分层单向 C++23 代码架构
 
-- **`iso_core`（`src/core/`）**：纯 C++23 核心层（零 Win32 / DirectX 头文件依赖），包含 JSON-RPC 2.0 解析器、MCP 协议序列化、UIAutomation 语义树剪枝与 `[#id]` 锚点分配、解析弹簧动画 `Spring1D` 及 Base64 编解码，支持高速离线单元测试。
-- **`iso_platform`（`src/platform/`）**：系统平台层，封装 `mxc_ffi.dll` 动态加载、SDDL 安全命名管道、文件映射双缓冲帧环 `FileBackedFrameRing`、祖先目录 ACL 管理以及隔离会话内的 UIA / 画面采集 / 输入引擎。
-- **`iso_render`（`src/render/`）**：硬件加速渲染层，基于 D3D11、DXGI Flip SwapChain、Direct2D、DirectWrite 与 `Windows.UI.Composition` 实现圆角实时背景高斯模糊表面。
-- **`iso_ui`（`src/ui/`）**：交互视图层（`AgentPipCard`），实现零外框无黑边画中画小窗、悬停渐隐顶栏、滚轮无级缩放与坐标映射转发。
-- **`src/app/`**：四个可执行入口（`IsoDesk`、`IsoDeskMcp`、`IsoDeskWorker`、`IsoDeskGuard`）。
+- **`iso_core`（`src/core/`）**：纯 C++23 核心层（零 Win32 / DirectX 头文件依赖），包含几何与分辨率解析、JSON-RPC 2.0 解析器、MCP 协议帧封装、自注册 `ToolRegistry`、UIAutomation 语义树纯函数剪枝与 `[#id]` 锚点分配、解析弹簧动画 `Spring1D` 及文本/Base64 编解码。
+- **`iso_win32`（`src/win32/`）**：零业务语义的 Win32 系统底座，封装 COM/句柄 RAII、UTF-8 与同目录路径解析、SDDL 安全命名管道、双缓冲共享内存帧环 `FileBackedFrameRing`、窗口响应性短超时探针 `IsWindowResponsive` 及 WIC JPEG 编解码。
+- **`iso_render`（`src/render/`）**：纯硬件图形渲染层，基于 D3D11、DXGI Flip SwapChain、Direct2D、DirectWrite 与 `Windows.UI.Composition` 实现圆角实时背景高斯模糊表面。
+- **`iso_ui`（`src/ui/`）**：画中画交互层（`PipController`、`PipPainter`、`AgentPipCard`），通过窄接口与宿主解耦，实现零外框无黑边画中画小窗、悬停渐隐顶栏、滚轮无级缩放与坐标映射转发。
+- **`iso_host`（`src/host/`）**：宿主机协调层（`MxcRuntime`、`AclLedger`、`SeatBroker` 与工具目录装配），管理 `IsolationSession` 生命周期、先落盘后授权的动态目录 ACL 账本及人工接管阻塞门控。
+- **`iso_worker`（`src/worker/`）**：隔离会话执行层，由薄 `WorkerRpcEngine` 编排五个正交子域：`display/`（物理分辨率切换与逻辑桌面视口裁剪）、`process/`（数据驱动启动隔离、同步命令执行与进程树管理）、`uia/`（受控超时 UIA 采集与语义点击）、`capture/`（`ScreenCompositor` 与 `WindowFrameProvider` 插件链）及 `input/`（硬件输入队列与消息回退注入）。
+- **`src/app/`**：四个薄可执行入口（`IsoDesk`、`IsoDeskMcp`、`IsoDeskWorker`、`IsoDeskGuard`），仅做进程级初始化与依赖装配。
 
 ---
 
@@ -74,7 +76,7 @@ Windows 按 **Session（会话空间）** 隔离 `win32k` 实例：
 ### 3. OpenGL / LWJGL 3D 应用按需零损耗直采
 隔离会话启动时创建共享内存映射槽 `gl_frame.bin`（通过环境变量 `ISODESK_GL_FRAME_FILE` 暴露）。平时渲染循环仅执行一次 `uint64` 序号比对（开销 `< 5 ns`），仅在画中画小窗打开或 AI 调用 `desktop_observe` 请求新帧（递增 `request_seq`）时才回读帧缓冲：
 
-- **Java / LWJGL（Minecraft 等）**：构建阶段在检测到 JDK 24+ 时自动编译 `isodesk-lwjgl-tap.jar`（利用 `java.lang.classfile` 在类加载期织入 `GLFW.glfwSwapBuffers`），并通过隔离会话内的 `JDK_JAVA_OPTIONS` 自动挂载。
+- **Java / LWJGL（Minecraft 等）**：构建阶段在检测到 JDK 25+ 时自动编译 `isodesk-lwjgl-tap.jar`（利用 JDK 25 `java.lang.classfile` 在类加载期织入 `SDLVideo.SDL_GL_SwapWindow` / `GLFW.glfwSwapBuffers` 与离屏 FBO Blit 点位），并通过隔离会话内的 `JDK_JAVA_OPTIONS` 自动挂载。
 - **原生 C / C++ OpenGL 程序**：只需包含头文件 `include/isodesk_gl_present.hpp`，在 `SwapBuffers(hdc)` 前调用一行代码即可接入实时画面回传：
 
 ```cpp
@@ -92,7 +94,7 @@ SwapBuffers(hdc);
 ### 1. 祖先链非继承遍历权限（兼容 `Path.toRealPath()` 与文件监听）
 隔离会话运行在独立临时账户 SID 下。当用户通过 `mount_paths` 挂载深层子目录（如 `C:\Users\Alice\Projects\Demo`）时，Java NIO `Path.toRealPath()`、Node `fs.realpath` 与 Rust `std::fs::canonicalize` 会逐级校验从盘符根目录到目标目录的父目录属性读取/遍历权限。
 
-IsoDesk 在为目标目录授予读写继承 ACL 的同时，会沿祖先链向上通过 `SetKernelObjectSecurity` 执行 `O(1)` 单节点 DACL 写入（不递归遍历 `C:\Users\<User>` 子树，且严格保留 `SE_DACL_PROTECTED` 标志），仅授予 `NO_INHERITANCE`（仅限当前文件夹、不向下继承）的最小遍历与属性读取权限（`FILE_TRAVERSE | FILE_READ_ATTRIBUTES`），既保证开发工具链完全兼容，又绝不泄露父目录中的其他私人文件。
+IsoDesk 在为目标目录授予读写继承 ACL 的同时，会沿祖先链向上通过 `SetKernelObjectSecurity` 执行 `O(1)` 单节点 DACL 写入（不递归遍历 `C:\Users\<User>` 子树，且严格保留 `SE_DACL_PROTECTED` 标志），仅授予 `NO_INHERITANCE`（仅限当前文件夹节点本身、绝不向下继承到兄弟子目录或文件）的遍历与属性读取权限（`FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE`），既保证开发工具链完全兼容，又绝不向父目录下的其他私人文件传播访问权。
 
 ### 2. 四重故障安全清理
 所有临时会话 ID、沙盒账户 SID 与授权目录列表均实时持久化至 `%LOCALAPPDATA%\IsoDesk\active_agent_seat.bak`。在以下任一场景下均会自动销毁隔离会话、删除临时交换目录并精准撤销全部挂载及祖先目录 ACE：

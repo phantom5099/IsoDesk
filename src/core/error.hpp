@@ -8,36 +8,28 @@
 #include <string_view>
 #include <utility>
 
-namespace peek::core {
+namespace isodesk::core {
 
 enum class ErrorDomain : std::uint8_t {
     Core = 0,
-    Config,
     PlatformWin32,
-    ShellCom,
     GraphicsD3D,
-    Layout,
 };
 
 enum class ErrorCode : std::uint16_t {
     InvalidArgument = 1,
     NotFound,
     AccessDenied,
-    AlreadyExists,
     ParseFailed,
     DeviceLost,
-    DesktopHookFailed,
     SystemCallFailed,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(ErrorDomain domain) noexcept {
     switch (domain) {
         case ErrorDomain::Core: return "Core";
-        case ErrorDomain::Config: return "Config";
         case ErrorDomain::PlatformWin32: return "PlatformWin32";
-        case ErrorDomain::ShellCom: return "ShellCom";
         case ErrorDomain::GraphicsD3D: return "GraphicsD3D";
-        case ErrorDomain::Layout: return "Layout";
     }
     return "Unknown";
 }
@@ -47,10 +39,8 @@ enum class ErrorCode : std::uint16_t {
         case ErrorCode::InvalidArgument: return "InvalidArgument";
         case ErrorCode::NotFound: return "NotFound";
         case ErrorCode::AccessDenied: return "AccessDenied";
-        case ErrorCode::AlreadyExists: return "AlreadyExists";
         case ErrorCode::ParseFailed: return "ParseFailed";
         case ErrorCode::DeviceLost: return "DeviceLost";
-        case ErrorCode::DesktopHookFailed: return "DesktopHookFailed";
         case ErrorCode::SystemCallFailed: return "SystemCallFailed";
     }
     return "Unknown";
@@ -89,22 +79,11 @@ using Result = std::expected<T, Error>;
 
 using Status = std::expected<void, Error>;
 
-} // namespace peek::core
+} // namespace isodesk::core
 
-#define PEEK_TRY(expr)                                          \
-    do {                                                        \
-        if (auto&& peek_try_res_ = (expr); !peek_try_res_) {    \
-            return std::unexpected(std::move(peek_try_res_.error())); \
-        }                                                       \
+#define ISODESK_TRY(expr)                                                \
+    do {                                                                 \
+        if (auto&& isodesk_try_res_ = (expr); !isodesk_try_res_) {       \
+            return std::unexpected(std::move(isodesk_try_res_.error())); \
+        }                                                                \
     } while (false)
-
-#if defined(_DEBUG) && defined(_MSC_VER)
-#define PEEK_ASSERT(cond)          \
-    do {                           \
-        if (!(cond)) {             \
-            __debugbreak();        \
-        }                          \
-    } while (false)
-#else
-#define PEEK_ASSERT(cond) ((void)0)
-#endif
