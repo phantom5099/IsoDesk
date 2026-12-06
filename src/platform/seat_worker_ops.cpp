@@ -181,7 +181,9 @@ bool SeatWorkerEngine::Initialize(std::string_view profile_dir_utf8, bool host_f
         if (std::filesystem::exists(tap_jar, ec)) {
             std::wstring jar_fwd = tap_jar.wstring();
             std::replace(jar_fwd.begin(), jar_fwd.end(), L'\\', L'/');
-            const std::wstring java_opt = L"-javaagent:\"" + jar_fwd + L"\"";
+            std::wstring gl_fwd = gl_bin.wstring();
+            std::replace(gl_fwd.begin(), gl_fwd.end(), L'\\', L'/');
+            const std::wstring java_opt = L"-javaagent:\"" + jar_fwd + L"=" + gl_fwd + L"\"";
             SetEnvironmentVariableW(L"JDK_JAVA_OPTIONS", java_opt.c_str());
         }
     }
@@ -192,6 +194,7 @@ bool SeatWorkerEngine::Initialize(std::string_view profile_dir_utf8, bool host_f
         SetEnvironmentVariableW(
             L"ELECTRON_EXTRA_LAUNCH_ARGS",
             L"--disable-direct-composition --disable-features=DirectComposition,CalculateNativeWinOcclusion");
+        SetEnvironmentVariableW(L"SDL_MOUSE_FOCUS_CLICKTHROUGH", L"1");
     }
 
     HANDLE hjob = CreateJobObjectW(nullptr, nullptr);
@@ -1958,12 +1961,16 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
             const std::uint64_t next_req = ext_hdr->request_seq + 1ULL;
             ext_hdr->request_seq = next_req;
             MemoryBarrier();
-            for (int wait_i = 0; wait_i < 16 && ext_hdr->captured_seq != next_req; ++wait_i) {
+            const int max_wait_iters = encode_jpeg ? 50 : 18;
+            for (int wait_i = 0; wait_i < max_wait_iters && ext_hdr->captured_seq != next_req; ++wait_i) {
                 Sleep(5);
             }
-            if (ext_hdr->captured_seq == next_req &&
+            const bool has_usable_gl_frame =
+                (ext_hdr->captured_seq == next_req ||
+                 (ext_hdr->captured_seq > 0ULL && (ext_hdr->pid == 0U || ext_hdr->pid == it->pid))) &&
                 ext_hdr->width >= 8U && ext_hdr->width <= core::kAgentMaxFrameWidth &&
-                ext_hdr->height >= 8U && ext_hdr->height <= core::kAgentMaxFrameHeight) {
+                ext_hdr->height >= 8U && ext_hdr->height <= core::kAgentMaxFrameHeight;
+            if (has_usable_gl_frame) {
                 const int gw = static_cast<int>(ext_hdr->width);
                 const int gh = static_cast<int>(ext_hdr->height);
                 const auto* gl_px = reinterpret_cast<const std::uint32_t*>(
@@ -1973,90 +1980,28 @@ bool SeatWorkerEngine::CaptureScreenAndEncode(
                 POINT cpt{0, 0};
                 GetClientRect(hwnd, &crc);
                 ClientToScreen(hwnd, &cpt);
+                const int cw = std::max(1, static_cast<int>(crc.right - crc.left));
+                const int ch = std::max(1, static_cast<int>(crc.bottom - crc.top));
 
-                if (windows.size() == 1U && !annotate_som) {
-                    active_cdp_doc_rect_ = {cpt.x, cpt.y, cpt.x + gw, cpt.y + gh};
-                    if (frame_ring.IsOpen()) {
-                        frame_ring.WriteFrameBgra(
-                            gl_px,
-                            static_cast<std::uint32_t>(gw),
-                            static_cast<std::uint32_t>(gh),
-                            static_cast<std::uint32_t>(gw * 4),
-                            core::AgentSeatState::AgentActive,
-                            "Active");
-                    }
-                    if (encode_jpeg && wic_) {
-                        ComPtr<IWICBitmap> wic_bmp;
-                        if (SUCCEEDED(wic_->CreateBitmapFromMemory(
-                                static_cast<UINT>(gw),
-                                static_cast<UINT>(gh),
-                                GUID_WICPixelFormat32bppBGRA,
-                                static_cast<UINT>(gw * 4),
-                                static_cast<UINT>(gw * gh * 4),
-                                const_cast<BYTE*>(reinterpret_cast<const BYTE*>(gl_px)),
-                                &wic_bmp)) &&
-                            wic_bmp) {
-                            ComPtr<IStream> mem_stream;
-                            if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) && mem_stream) {
-                                ComPtr<IWICBitmapEncoder> encoder;
-                                if (SUCCEEDED(wic_->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
-                                    SUCCEEDED(encoder->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) {
-                                    ComPtr<IWICBitmapFrameEncode> frame;
-                                    ComPtr<IPropertyBag2> props;
-                                    if (SUCCEEDED(encoder->CreateNewFrame(&frame, &props)) && frame) {
-                                        if (props) {
-                                            PROPBAG2 opt{};
-                                            wchar_t qname[] = L"ImageQuality";
-                                            opt.pstrName = qname;
-                                            VARIANT var{};
-                                            var.vt = VT_R4;
-                                            var.fltVal = 0.82f;
-                                            (void)props->Write(1, &opt, &var);
-                                        }
-                                        if (SUCCEEDED(frame->Initialize(props.Get()))) {
-                                            (void)frame->SetSize(static_cast<UINT>(gw), static_cast<UINT>(gh));
-                                            WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
-                                            (void)frame->SetPixelFormat(&fmt);
-                                            (void)frame->WriteSource(wic_bmp.Get(), nullptr);
-                                            if (SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit())) {
-                                                STATSTG stg{};
-                                                if (SUCCEEDED(mem_stream->Stat(&stg, STATFLAG_NONAME)) &&
-                                                    stg.cbSize.QuadPart > 0) {
-                                                    const auto sz = static_cast<std::size_t>(stg.cbSize.QuadPart);
-                                                    std::vector<std::uint8_t> jpg_bytes(sz);
-                                                    const LARGE_INTEGER zero{};
-                                                    (void)mem_stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-                                                    ULONG cb_read = 0;
-                                                    if (SUCCEEDED(mem_stream->Read(
-                                                            jpg_bytes.data(), static_cast<ULONG>(sz), &cb_read)) &&
-                                                        cb_read > 0) {
-                                                        jpg_bytes.resize(cb_read);
-                                                        out_jpeg_base64 = core::AgentSeatModel::EncodeBase64(jpg_bytes);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    SelectObject(mem_dc, old_bmp);
-                    DeleteObject(dib);
-                    DeleteDC(mem_dc);
-                    ReleaseDC(nullptr, screen_dc);
-                    return true;
-                }
-
-                for (int row = 0; row < gh; ++row) {
+                for (int row = 0; row < ch; ++row) {
                     const int dy = cpt.y + row;
                     if (dy < 0 || dy >= scr_h) continue;
-                    const std::uint32_t* srow = gl_px + static_cast<std::size_t>(row) * gw;
+                    const int sy = std::min(gh - 1, (row * gh) / ch);
+                    const std::uint32_t* srow = gl_px + static_cast<std::size_t>(sy) * gw;
                     std::uint32_t* drow = screen_px + static_cast<std::size_t>(dy) * scr_w;
-                    for (int col = 0; col < gw; ++col) {
-                        const int dx = cpt.x + col;
-                        if (dx < 0 || dx >= scr_w) continue;
-                        drow[dx] = srow[col] | 0xFF000000U;
+                    if (cw == gw) {
+                        for (int col = 0; col < cw; ++col) {
+                            const int dx = cpt.x + col;
+                            if (dx < 0 || dx >= scr_w) continue;
+                            drow[dx] = srow[col] | 0xFF000000U;
+                        }
+                    } else {
+                        for (int col = 0; col < cw; ++col) {
+                            const int dx = cpt.x + col;
+                            if (dx < 0 || dx >= scr_w) continue;
+                            const int sx = std::min(gw - 1, (col * gw) / cw);
+                            drow[dx] = srow[sx] | 0xFF000000U;
+                        }
                     }
                 }
                 any_meaningful_window = true;
@@ -2401,7 +2346,8 @@ void SeatWorkerEngine::DispatchClientMousePoint(
 
         const int scr_w = std::max(2, GetSystemMetrics(SM_CXSCREEN));
         const int scr_h = std::max(2, GetSystemMetrics(SM_CYSCREEN));
-        if (screen_x >= 0 && screen_x < scr_w && screen_y >= 0 && screen_y < scr_h) {
+        if (GetSystemMetrics(SM_MOUSEPRESENT) != 0 &&
+            screen_x >= 0 && screen_x < scr_w && screen_y >= 0 && screen_y < scr_h) {
             const LONG abs_x = static_cast<LONG>((static_cast<std::int64_t>(screen_x) * 65535LL) / (scr_w - 1));
             const LONG abs_y = static_cast<LONG>((static_cast<std::int64_t>(screen_y) * 65535LL) / (scr_h - 1));
 
@@ -2497,7 +2443,8 @@ void SeatWorkerEngine::DispatchClientDrag(
         if (root != nullptr) SetForegroundWindow(root);
         const int scr_w = std::max(2, GetSystemMetrics(SM_CXSCREEN));
         const int scr_h = std::max(2, GetSystemMetrics(SM_CYSCREEN));
-        if (start_x >= 0 && start_x < scr_w && start_y >= 0 && start_y < scr_h &&
+        if (GetSystemMetrics(SM_MOUSEPRESENT) != 0 &&
+            start_x >= 0 && start_x < scr_w && start_y >= 0 && start_y < scr_h &&
             end_x >= 0 && end_x < scr_w && end_y >= 0 && end_y < scr_h) {
             auto send_abs = [&](int x, int y, DWORD flags) {
                 INPUT in{};
