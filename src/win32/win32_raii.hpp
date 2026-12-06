@@ -4,7 +4,7 @@
 
 #include <windows.h>
 #include <objbase.h>
-#include <psapi.h>
+#include <oleauto.h>
 #include <wrl/client.h>
 
 #include <memory>
@@ -12,7 +12,7 @@
 #include <string>
 #include <string_view>
 
-namespace peek::platform {
+namespace isodesk::win32 {
 
 template <typename T>
 using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -33,10 +33,18 @@ struct HiconDeleter {
     }
 };
 
-struct HbitmapDeleter {
-    void operator()(HBITMAP h) const noexcept {
-        if (h != nullptr) {
-            DeleteObject(h);
+struct GdiObjectDeleter {
+    void operator()(HGDIOBJ obj) const noexcept {
+        if (obj != nullptr) {
+            DeleteObject(obj);
+        }
+    }
+};
+
+struct CreatedDcDeleter {
+    void operator()(HDC dc) const noexcept {
+        if (dc != nullptr) {
+            DeleteDC(dc);
         }
     }
 };
@@ -45,6 +53,39 @@ struct HmenuDeleter {
     void operator()(HMENU h) const noexcept {
         if (h != nullptr) {
             DestroyMenu(h);
+        }
+    }
+};
+
+struct ModuleDeleter {
+    void operator()(HMODULE m) const noexcept {
+        if (m != nullptr) {
+            FreeLibrary(m);
+        }
+    }
+};
+
+struct MappedViewDeleter {
+    void operator()(void* p) const noexcept {
+        if (p != nullptr) {
+            UnmapViewOfFile(p);
+        }
+    }
+};
+
+struct BstrDeleter {
+    void operator()(OLECHAR* b) const noexcept {
+        if (b != nullptr) {
+            SysFreeString(b);
+        }
+    }
+};
+
+template <typename T>
+struct LocalMemDeleter {
+    void operator()(T* p) const noexcept {
+        if (p != nullptr) {
+            LocalFree(p);
         }
     }
 };
@@ -60,17 +101,58 @@ struct CoTaskMemDeleter {
 
 using UniqueHandle = std::unique_ptr<void, HandleDeleter>;
 using UniqueHicon = std::unique_ptr<HICON__, HiconDeleter>;
-using UniqueHbitmap = std::unique_ptr<HBITMAP__, HbitmapDeleter>;
+using UniqueHbitmap = std::unique_ptr<HBITMAP__, GdiObjectDeleter>;
+using UniqueGdiObject = std::unique_ptr<void, GdiObjectDeleter>;
+using UniqueCreatedDc = std::unique_ptr<HDC__, CreatedDcDeleter>;
 using UniqueHmenu = std::unique_ptr<HMENU__, HmenuDeleter>;
+using UniqueModule = std::unique_ptr<HINSTANCE__, ModuleDeleter>;
+using UniqueMappedView = std::unique_ptr<void, MappedViewDeleter>;
+using UniqueBstr = std::unique_ptr<OLECHAR, BstrDeleter>;
+template <typename T>
+using UniqueLocalMem = std::unique_ptr<T, LocalMemDeleter<T>>;
 template <typename T>
 using UniqueCoTaskMem = std::unique_ptr<T, CoTaskMemDeleter<T>>;
+
+class ScopedWindowDc {
+public:
+    explicit ScopedWindowDc(HWND hwnd) noexcept : hwnd_(hwnd), dc_(GetDC(hwnd)) {}
+    ~ScopedWindowDc() {
+        if (dc_ != nullptr) {
+            ReleaseDC(hwnd_, dc_);
+        }
+    }
+    ScopedWindowDc(const ScopedWindowDc&) = delete;
+    ScopedWindowDc& operator=(const ScopedWindowDc&) = delete;
+
+    [[nodiscard]] HDC Get() const noexcept { return dc_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return dc_ != nullptr; }
+
+private:
+    HWND hwnd_{nullptr};
+    HDC dc_{nullptr};
+};
+
+class ScopedSelectObject {
+public:
+    ScopedSelectObject(HDC dc, HGDIOBJ obj) noexcept
+        : dc_(dc), prev_((dc != nullptr && obj != nullptr) ? SelectObject(dc, obj) : nullptr) {}
+    ~ScopedSelectObject() {
+        if (dc_ != nullptr && prev_ != nullptr) {
+            SelectObject(dc_, prev_);
+        }
+    }
+    ScopedSelectObject(const ScopedSelectObject&) = delete;
+    ScopedSelectObject& operator=(const ScopedSelectObject&) = delete;
+
+private:
+    HDC dc_{nullptr};
+    HGDIOBJ prev_{nullptr};
+};
 
 class ScopedCoInit {
 public:
     explicit ScopedCoInit(DWORD coinit_flags = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) noexcept {
-        const HRESULT hr = CoInitializeEx(nullptr, coinit_flags);
-        initialized_ = SUCCEEDED(hr);
-        hr_ = hr;
+        initialized_ = SUCCEEDED(CoInitializeEx(nullptr, coinit_flags));
     }
     ~ScopedCoInit() {
         if (initialized_) {
@@ -80,12 +162,8 @@ public:
     ScopedCoInit(const ScopedCoInit&) = delete;
     ScopedCoInit& operator=(const ScopedCoInit&) = delete;
 
-    [[nodiscard]] bool Ok() const noexcept { return initialized_ || hr_ == RPC_E_CHANGED_MODE; }
-    [[nodiscard]] HRESULT Hr() const noexcept { return hr_; }
-
 private:
     bool initialized_{false};
-    HRESULT hr_{E_FAIL};
 };
 
 [[nodiscard]] inline core::Error HrToError(
@@ -118,25 +196,4 @@ private:
         loc);
 }
 
-struct ProcessMemoryStats {
-    double working_set_mb{0.0};
-    double private_usage_mb{0.0};
-};
-
-[[nodiscard]] inline ProcessMemoryStats QueryProcessMemory() noexcept {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof(pmc);
-    if (GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
-            sizeof(pmc))) {
-        constexpr double kBytesPerMb = 1024.0 * 1024.0;
-        return {
-            static_cast<double>(pmc.WorkingSetSize) / kBytesPerMb,
-            static_cast<double>(pmc.PrivateUsage) / kBytesPerMb,
-        };
-    }
-    return {};
-}
-
-} // namespace peek::platform
+} // namespace isodesk::win32

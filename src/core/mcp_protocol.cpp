@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include <format>
 
-namespace peek::core {
+namespace isodesk::core {
 
 JsonValue JsonValue::MakeBool(bool b) noexcept {
     JsonValue v{};
@@ -302,21 +302,17 @@ private:
 
         const char c = src_[pos_];
         if (c == 'n') {
-            if (MatchLiteral("null")) return JsonValue::MakeNull();
-            return std::nullopt;
+            return MatchLiteral("null") ? std::optional<JsonValue>(JsonValue::MakeNull()) : std::nullopt;
         }
         if (c == 't') {
-            if (MatchLiteral("true")) return JsonValue::MakeBool(true);
-            return std::nullopt;
+            return MatchLiteral("true") ? std::optional<JsonValue>(JsonValue::MakeBool(true)) : std::nullopt;
         }
         if (c == 'f') {
-            if (MatchLiteral("false")) return JsonValue::MakeBool(false);
-            return std::nullopt;
+            return MatchLiteral("false") ? std::optional<JsonValue>(JsonValue::MakeBool(false)) : std::nullopt;
         }
         if (c == '"') {
             auto s = ParseString();
-            if (!s) return std::nullopt;
-            return JsonValue::MakeString(*s);
+            return s ? std::optional<JsonValue>(JsonValue::MakeString(*s)) : std::nullopt;
         }
         if (c == '[') {
             ++pos_;
@@ -419,6 +415,36 @@ void SerializeImpl(const JsonValue& v, std::string& out) {
     }
 }
 
+std::string CompactJsonRaw(std::string_view raw_json) {
+    std::string compact;
+    compact.reserve(raw_json.size());
+    bool in_str = false;
+    bool escaped = false;
+    for (char c : raw_json) {
+        if (in_str) {
+            compact.push_back(c);
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            compact.push_back(c);
+            continue;
+        }
+        if (c == '\n' || c == '\r') {
+            continue;
+        }
+        compact.push_back(c);
+    }
+    return compact;
+}
+
 } // namespace
 
 std::optional<JsonValue> McpProtocol::ParseJson(std::string_view text) {
@@ -507,37 +533,29 @@ std::string McpProtocol::BuildPongResponse(std::string_view id_raw_json) {
         id_raw_json.empty() ? "null" : id_raw_json);
 }
 
-std::string McpProtocol::BuildToolsListResponse(std::string_view id_raw_json) {
-    static constexpr std::string_view kToolsArrayJson = R"([
-{"name":"desktop_seat_ensure","description":"Start or reuse IsoDesk's isolated background Windows desktop seat (<1s cold boot, zero focus stealing on host desktop). Grants full access on mount_paths plus non-inheriting ancestor traverse ACLs so Java Path.toRealPath() and WatchService work seamlessly.","inputSchema":{"type":"object","properties":{"backend":{"type":"string","enum":["auto","isolation_session","host_window"],"description":"Isolation backend (default: auto -> MXC IsolationSession)."},"mount_paths":{"type":"array","items":{"type":"string"},"description":"Host directory paths granted to the isolated agent seat."},"resolution":{"type":"string","description":"Optional virtual desktop resolution request (e.g. '1920x1080', '1280x720')."}},"additionalProperties":false}},
-{"name":"desktop_seat_release","description":"Stop and deprovision the active isolated desktop seat, terminating all child apps and revoking temporary directory ACLs.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-{"name":"desktop_launch_app","description":"Launch a GUI application, game, browser, or dedicated console window inside the isolated desktop seat. Verifies cwd accessibility, isolates Chromium/Edge/VS Code user-data-dir by default, and returns resolved executable, command_line, effective_cwd, pid, and hwnd.","inputSchema":{"type":"object","properties":{"executable":{"type":"string","description":"Executable name or full path (e.g. notepad.exe, msedge.exe, java.exe, powershell.exe)."},"args":{"type":"string","description":"Optional command-line arguments."},"cwd":{"type":"string","description":"Optional working directory (must be accessible to the isolated seat; mount first via desktop_seat_ensure)."},"isolate_profile":{"type":"boolean","description":"Auto-inject isolated --user-data-dir for single-instance browsers/IDEs (default: true)."}},"required":["executable"],"additionalProperties":false}},
-{"name":"desktop_run_command","description":"Execute a CLI command or script synchronously inside the isolated desktop session with captured stdout, stderr, and exit_code (ideal for probes, file checks, builds, or headless launchers without screen-scraping a console).","inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Command line or script text to execute inside the isolated seat."},"shell":{"type":"string","enum":["powershell","cmd","raw"],"description":"Execution shell wrapper (default: 'powershell'). Use 'raw' to pass command directly to CreateProcessW."},"cwd":{"type":"string","description":"Optional working directory."},"timeout_ms":{"type":"integer","description":"Maximum wait time in milliseconds before terminating (default: 30000, max: 300000)."}},"required":["command"],"additionalProperties":false}},
-{"name":"desktop_manage_process","description":"List running processes inside the isolated desktop session or terminate a specific leftover/hung child process tree by pid or process_name without tearing down the seat.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","kill"],"description":"'list' active session processes or 'kill' matching process(es)."},"pid":{"type":"integer","description":"Target process ID inside the isolated session when action is 'kill'."},"process_name":{"type":"string","description":"Optional executable name filter (e.g. 'java.exe') when action is 'kill' or 'list'."}},"required":["action"],"additionalProperties":false}},
-{"name":"desktop_observe","description":"Observe the isolated desktop: returns visible windows (including OpenGL/Chromium full-bleed framebuffer capture), pruned interactive UIAutomation elements with [#id] anchors, and an optional screenshot.","inputSchema":{"type":"object","properties":{"include_screenshot":{"type":"boolean","description":"Attach compressed JPEG screenshot (default: true)."},"annotate_som":{"type":"boolean","description":"Draw [#id] Set-of-Marks boxes on the screenshot (default: false)."},"max_elements":{"type":"integer","description":"Maximum interactive UIA elements to return (default: 100)."},"window_filter":{"type":"string","description":"Optional substring filter on window title."}},"additionalProperties":false}},
-{"name":"desktop_act_element","description":"Perform a zero-drift UIAutomation semantic action directly on an [#id] element from the latest desktop_observe call.","inputSchema":{"type":"object","properties":{"element_id":{"type":"integer","description":"1-based [#id] anchor from desktop_observe."},"action":{"type":"string","enum":["click","double_click","right_click","set_value","focus","toggle","scroll_down","scroll_up"],"description":"Action to perform on the element."},"value":{"type":"string","description":"Text value when action is set_value."}},"required":["element_id","action"],"additionalProperties":false}},
-{"name":"desktop_input","description":"Inject native hardware-queue mouse or keyboard input inside the isolated desktop seat (updates idle/AFK timers in games without touching the host user's cursor or focus).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["click","double_click","right_click","move","drag","wheel","type","key_chord"],"description":"Input primitive to execute."},"x":{"type":"integer","description":"Target X coordinate in isolated desktop pixels."},"y":{"type":"integer","description":"Target Y coordinate in isolated desktop pixels."},"end_x":{"type":"integer","description":"Drag destination X coordinate."},"end_y":{"type":"integer","description":"Drag destination Y coordinate."},"delta_y":{"type":"integer","description":"Mouse wheel delta (e.g. -120 down, +120 up)."},"text":{"type":"string","description":"Unicode text to type when action is type."},"keys":{"type":"string","description":"Key chord such as 'Enter', 'Escape', 'Tab', 'Ctrl+L', 'Ctrl+Shift+I', 'Alt+F4'."}},"required":["action"],"additionalProperties":false}},
-{"name":"desktop_request_human_help","description":"Alert the human user via IsoDesk's frameless Picture-in-Picture window (e.g. for QR login, 2FA, CAPTCHA, or confirmation) and wait until the human finishes and clicks Resume.","inputSchema":{"type":"object","properties":{"reason":{"type":"string","description":"Clear prompt shown to the human explaining what action is needed."},"timeout_sec":{"type":"integer","description":"Max seconds to wait for human completion (default: 180)."}},"required":["reason"],"additionalProperties":false}}
-])";
-
-    std::string compact;
-    compact.reserve(kToolsArrayJson.size());
-    bool in_str = false;
-    for (std::size_t i = 0; i < kToolsArrayJson.size(); ++i) {
-        const char c = kToolsArrayJson[i];
-        if (c == '"' && (i == 0 || kToolsArrayJson[i - 1] != '\\')) {
-            in_str = !in_str;
+std::string McpProtocol::BuildToolsListResponse(
+    std::string_view id_raw_json,
+    std::span<const ToolSpec> specs) {
+    std::string arr = "[";
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (i > 0U) {
+            arr.push_back(',');
         }
-        if (!in_str && (c == '\n' || c == '\r')) {
-            continue;
-        }
-        compact.push_back(c);
+        const std::string schema = specs[i].input_schema_json.empty()
+            ? R"({"type":"object","properties":{},"additionalProperties":false})"
+            : CompactJsonRaw(specs[i].input_schema_json);
+        arr += std::format(
+            R"({{"name":"{}","description":"{}","inputSchema":{}}})",
+            EscapeJsonString(specs[i].name),
+            EscapeJsonString(specs[i].description),
+            schema);
     }
+    arr.push_back(']');
 
     return std::format(
         R"({{"jsonrpc":"2.0","id":{},"result":{{"tools":{}}}}})",
         id_raw_json.empty() ? "null" : id_raw_json,
-        compact);
+        arr);
 }
 
 std::string McpProtocol::BuildToolCallResponse(
@@ -572,4 +590,4 @@ std::string McpProtocol::BuildErrorResponse(
         EscapeJsonString(message_utf8));
 }
 
-} // namespace peek::core
+} // namespace isodesk::core

@@ -1,10 +1,13 @@
 #pragma once
 
+#include <charconv>
 #include <cmath>
 #include <compare>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
-namespace peek::core {
+namespace isodesk::core {
 
 struct DipTag {};
 struct PxTag {};
@@ -37,8 +40,6 @@ struct Rect2D {
 
     constexpr auto operator<=>(const Rect2D&) const = default;
 
-    [[nodiscard]] constexpr T Left() const noexcept { return x; }
-    [[nodiscard]] constexpr T Top() const noexcept { return y; }
     [[nodiscard]] constexpr T Right() const noexcept { return x + width; }
     [[nodiscard]] constexpr T Bottom() const noexcept { return y + height; }
 
@@ -64,29 +65,6 @@ using PxRect = Rect2D<std::int32_t, PxTag>;
     return {static_cast<float>(p.x) / safe_scale, static_cast<float>(p.y) / safe_scale};
 }
 
-[[nodiscard]] constexpr DipSize ToDip(PxSize s, float dpi_scale) noexcept {
-    const float safe_scale = dpi_scale > 0.0f ? dpi_scale : 1.0f;
-    return {static_cast<float>(s.width) / safe_scale, static_cast<float>(s.height) / safe_scale};
-}
-
-[[nodiscard]] constexpr DipRect ToDip(PxRect r, float dpi_scale) noexcept {
-    const float safe_scale = dpi_scale > 0.0f ? dpi_scale : 1.0f;
-    return {
-        static_cast<float>(r.x) / safe_scale,
-        static_cast<float>(r.y) / safe_scale,
-        static_cast<float>(r.width) / safe_scale,
-        static_cast<float>(r.height) / safe_scale,
-    };
-}
-
-[[nodiscard]] inline PxPoint ToPx(DipPoint p, float dpi_scale) noexcept {
-    const float safe_scale = dpi_scale > 0.0f ? dpi_scale : 1.0f;
-    return {
-        static_cast<std::int32_t>(std::lround(p.x * safe_scale)),
-        static_cast<std::int32_t>(std::lround(p.y * safe_scale)),
-    };
-}
-
 [[nodiscard]] inline PxSize ToPx(DipSize s, float dpi_scale) noexcept {
     const float safe_scale = dpi_scale > 0.0f ? dpi_scale : 1.0f;
     return {
@@ -95,42 +73,33 @@ using PxRect = Rect2D<std::int32_t, PxTag>;
     };
 }
 
-[[nodiscard]] inline PxRect ToPx(DipRect r, float dpi_scale) noexcept {
-    const float safe_scale = dpi_scale > 0.0f ? dpi_scale : 1.0f;
-    return {
-        static_cast<std::int32_t>(std::lround(r.x * safe_scale)),
-        static_cast<std::int32_t>(std::lround(r.y * safe_scale)),
-        static_cast<std::int32_t>(std::lround(r.width * safe_scale)),
-        static_cast<std::int32_t>(std::lround(r.height * safe_scale)),
-    };
+// Boundary parser (`S-C01`): parses "1280x720" / "1920X1080" into validated pixel dimensions.
+[[nodiscard]] inline std::optional<PxSize> ParseResolutionSpec(
+    std::string_view spec,
+    std::int32_t min_w = 640,
+    std::int32_t min_h = 480,
+    std::int32_t max_w = 1920,
+    std::int32_t max_h = 1080) noexcept {
+    while (!spec.empty() && spec.front() == ' ') spec.remove_prefix(1);
+    while (!spec.empty() && spec.back() == ' ') spec.remove_suffix(1);
+    const auto xpos = spec.find_first_of("xX");
+    if (xpos == std::string_view::npos || xpos == 0 || xpos + 1U >= spec.size()) {
+        return std::nullopt;
+    }
+    const std::string_view w_str = spec.substr(0, xpos);
+    const std::string_view h_str = spec.substr(xpos + 1U);
+    std::int32_t w = 0;
+    std::int32_t h = 0;
+    const auto [wp, wec] = std::from_chars(w_str.data(), w_str.data() + w_str.size(), w);
+    const auto [hp, hec] = std::from_chars(h_str.data(), h_str.data() + h_str.size(), h);
+    if (wec != std::errc{} || wp != w_str.data() + w_str.size() ||
+        hec != std::errc{} || hp != h_str.data() + h_str.size()) {
+        return std::nullopt;
+    }
+    if (w < min_w || h < min_h || w > max_w || h > max_h) {
+        return std::nullopt;
+    }
+    return PxSize{w, h};
 }
 
-template <typename Tag, typename Rep = std::uint64_t>
-class StrongId {
-public:
-    constexpr StrongId() noexcept = default;
-    constexpr explicit StrongId(Rep value) noexcept : value_(value) {}
-
-    [[nodiscard]] constexpr Rep Raw() const noexcept { return value_; }
-    [[nodiscard]] constexpr bool Valid() const noexcept { return value_ != 0; }
-
-    constexpr auto operator<=>(const StrongId&) const = default;
-
-private:
-    Rep value_{0};
-};
-
-using WidgetId = StrongId<struct WidgetIdTag>;
-using DeckId = StrongId<struct DeckIdTag>;
-using ItemId = StrongId<struct ItemIdTag>;
-using MonitorId = StrongId<struct MonitorIdTag>;
-using IconKey = StrongId<struct IconKeyTag>;
-
-struct ColorRgba {
-    float r{0.0f};
-    float g{0.0f};
-    float b{0.0f};
-    float a{1.0f};
-};
-
-} // namespace peek::core
+} // namespace isodesk::core

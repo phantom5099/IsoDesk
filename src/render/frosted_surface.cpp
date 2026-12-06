@@ -1,7 +1,7 @@
 #include "render/frosted_surface.hpp"
 
 #include "core/log.hpp"
-#include "platform/dpi_helpers.hpp"
+#include "win32/dpi_helpers.hpp"
 
 #include <d2d1effects.h>
 #include <dispatcherqueue.h>
@@ -20,7 +20,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace peek::render {
+namespace isodesk::render {
 
 namespace {
 
@@ -41,7 +41,7 @@ struct GaussianBlurEffect : winrt::implements<
                                 Wge::IGraphicsEffect,
                                 Wge::IGraphicsEffectSource,
                                 ABI::Windows::Graphics::Effects::IGraphicsEffectD2D1Interop> {
-    winrt::hstring name{L"PeekBlur"};
+    winrt::hstring name{L"IsoDeskBlur"};
     Wge::IGraphicsEffectSource source{nullptr};
     float blur_amount{26.0f};
 
@@ -104,7 +104,9 @@ struct GaussianBlurEffect : winrt::implements<
         return S_OK;
     }
 
-    STDMETHODIMP GetSource(UINT index, ABI::Windows::Graphics::Effects::IGraphicsEffectSource** out_source) noexcept override {
+    STDMETHODIMP GetSource(
+        UINT index,
+        ABI::Windows::Graphics::Effects::IGraphicsEffectSource** out_source) noexcept override {
         if (!out_source) return E_POINTER;
         *out_source = nullptr;
         if (index != 0 || !source) return E_INVALIDARG;
@@ -118,7 +120,7 @@ struct SaturationEffect : winrt::implements<
                               Wge::IGraphicsEffect,
                               Wge::IGraphicsEffectSource,
                               ABI::Windows::Graphics::Effects::IGraphicsEffectD2D1Interop> {
-    winrt::hstring name{L"PeekSaturation"};
+    winrt::hstring name{L"IsoDeskSaturation"};
     Wge::IGraphicsEffectSource source{nullptr};
     float saturation{1.35f};
 
@@ -169,7 +171,9 @@ struct SaturationEffect : winrt::implements<
         return S_OK;
     }
 
-    STDMETHODIMP GetSource(UINT index, ABI::Windows::Graphics::Effects::IGraphicsEffectSource** out_source) noexcept override {
+    STDMETHODIMP GetSource(
+        UINT index,
+        ABI::Windows::Graphics::Effects::IGraphicsEffectSource** out_source) noexcept override {
         if (!out_source) return E_POINTER;
         *out_source = nullptr;
         if (index != 0 || !source) return E_INVALIDARG;
@@ -178,7 +182,7 @@ struct SaturationEffect : winrt::implements<
     }
 };
 
-// Keep one DispatcherQueueController alive per UI thread for Windows.UI.Composition.
+// `Windows.UI.Composition` requires one thread-bound `DispatcherQueueController` per UI thread.
 struct ThreadDispatcherQueue {
     ABI::Windows::System::IDispatcherQueueController* controller{nullptr};
     bool ro_initialized{false};
@@ -213,11 +217,10 @@ struct FrostedGlassWindow::Impl {
     float dpi_scale{1.0f};
     bool has_live_blur{false};
 
-    platform::ComPtr<IDXGISwapChain1> swap_chain;
-    platform::ComPtr<ID2D1DeviceContext> d2d_context;
-    platform::ComPtr<ID2D1Bitmap1> target_bitmap;
+    win32::ComPtr<IDXGISwapChain1> swap_chain;
+    win32::ComPtr<ID2D1DeviceContext> d2d_context;
+    win32::ComPtr<ID2D1Bitmap1> target_bitmap;
 
-    // Windows.UI.Composition tree (real-time GPU HostBackdropBrush + GaussianBlur + RoundedClip)
     Wuc::Compositor compositor{nullptr};
     Wucd::DesktopWindowTarget target{nullptr};
     Wuc::ContainerVisual root_container{nullptr};
@@ -226,18 +229,17 @@ struct FrostedGlassWindow::Impl {
     Wuc::SpriteVisual content_visual{nullptr};
     Wuc::CompositionSurfaceBrush content_brush{nullptr};
 
-    // Fallback plain DirectComposition if WinRT Compositor is unavailable
-    platform::ComPtr<IDCompositionTarget> fallback_target;
-    platform::ComPtr<IDCompositionVisual> fallback_visual;
+    win32::ComPtr<IDCompositionTarget> fallback_target;
+    win32::ComPtr<IDCompositionVisual> fallback_visual;
 
     core::Status BindSwapChainTarget() {
         d2d_context->SetTarget(nullptr);
         target_bitmap.Reset();
 
-        platform::ComPtr<IDXGISurface> surface;
+        win32::ComPtr<IDXGISurface> surface;
         HRESULT hr = swap_chain->GetBuffer(0, IID_PPV_ARGS(&surface));
         if (FAILED(hr)) {
-            return std::unexpected(platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "SwapChain GetBuffer failed"));
+            return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "SwapChain GetBuffer failed"));
         }
 
         const float dpi = dpi_scale * 96.0f;
@@ -250,7 +252,7 @@ struct FrostedGlassWindow::Impl {
         hr = d2d_context->CreateBitmapFromDxgiSurface(surface.Get(), &props, &target_bitmap);
         if (FAILED(hr)) {
             return std::unexpected(
-                platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateBitmapFromDxgiSurface failed"));
+                win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateBitmapFromDxgiSurface failed"));
         }
 
         d2d_context->SetTarget(target_bitmap.Get());
@@ -264,21 +266,20 @@ struct FrostedGlassWindow::Impl {
                 return false;
             }
 
-            // Tell Win11 DWM to allow real-time HostBackdropBrush sampling on this Win32 window,
-            // while disabling the rectangular grey DWM system backdrop and default square shadow.
-            const DWORD nc_disabled = 1U; // DWMNCRP_DISABLED
+            // Enable `HostBackdropBrush` while suppressing Win11 DWM's square inactive border & grey backdrop.
+            const DWORD nc_disabled = 1U;
             DwmSetWindowAttribute(hwnd, kDwmwaNcRenderingPolicy, &nc_disabled, sizeof(nc_disabled));
 
             const BOOL dark = TRUE;
             DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
 
-            const UINT corner_none = 1U; // DWMWCP_DONOTROUND
+            const UINT corner_none = 1U;
             DwmSetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &corner_none, sizeof(corner_none));
 
             const UINT border_none = 0xFFFFFFFEU;
             DwmSetWindowAttribute(hwnd, kDwmwaBorderColor, &border_none, sizeof(border_none));
 
-            const int backdrop_none = 1; // DWMSBT_DISABLE (never show grey Win11 inactive rectangle!)
+            const int backdrop_none = 1;
             DwmSetWindowAttribute(hwnd, kDwmwaSystemBackdropType, &backdrop_none, sizeof(backdrop_none));
 
             const BOOL use_host_backdrop = TRUE;
@@ -286,7 +287,6 @@ struct FrostedGlassWindow::Impl {
 
             compositor = Wuc::Compositor();
 
-            // Attach Compositor target to Win32 HWND
             auto desktop_interop = compositor.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
             ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget* raw_target = nullptr;
             HRESULT hr = desktop_interop->CreateDesktopWindowTarget(hwnd, TRUE, &raw_target);
@@ -298,7 +298,6 @@ struct FrostedGlassWindow::Impl {
             root_container = compositor.CreateContainerVisual();
             root_container.Size({static_cast<float>(size_px.width), static_cast<float>(size_px.height)});
 
-            // Build GPU Effect Graph: HostBackdropBrush -> GaussianBlur(26) -> Saturation(1.35)
             auto blur_effect = winrt::make_self<GaussianBlurEffect>();
             blur_effect->source = Wuc::CompositionEffectSourceParameter(L"backdrop");
             blur_effect->blur_amount = 26.0f;
@@ -312,7 +311,6 @@ struct FrostedGlassWindow::Impl {
             auto host_backdrop = compositor.CreateHostBackdropBrush();
             effect_brush.SetSourceParameter(L"backdrop", host_backdrop);
 
-            // Clipped rounded-rectangle frosted glass layer
             blur_visual = compositor.CreateSpriteVisual();
             blur_visual.Brush(effect_brush);
 
@@ -320,7 +318,6 @@ struct FrostedGlassWindow::Impl {
             clip_geometry.CornerRadius({24.0f * dpi_scale, 24.0f * dpi_scale});
             blur_visual.Clip(compositor.CreateGeometricClip(clip_geometry));
 
-            // Direct2D SwapChain content layer on top of the live frosted glass
             auto comp_interop = compositor.as<ABI::Windows::UI::Composition::ICompositorInterop>();
             ABI::Windows::UI::Composition::ICompositionSurface* raw_surface = nullptr;
             hr = comp_interop->CreateCompositionSurfaceForSwapChain(swap_chain.Get(), &raw_surface);
@@ -343,11 +340,11 @@ struct FrostedGlassWindow::Impl {
 
             target.Root(root_container);
             has_live_blur = true;
-            core::LogInfo("FrostedGlassWindow initialized with live GPU HostBackdropBrush + GaussianBlur + Saturation.");
+            core::LogInfo("FrostedGlassWindow initialized with live GPU HostBackdropBrush.");
             return true;
         } catch (...) {
             has_live_blur = false;
-            core::LogWarn("WinRT HostBackdropBrush unavailable in this session; falling back to plain DirectComposition.");
+            core::LogWarn("WinRT HostBackdropBrush unavailable; falling back to plain DirectComposition.");
             return false;
         }
     }
@@ -360,7 +357,7 @@ core::Status FrostedGlassWindow::Bind(GraphicsDevice& gfx, HWND hwnd, core::PxSi
     impl_->gfx = &gfx;
     impl_->hwnd = hwnd;
     impl_->size_px = {std::max(1, size_px.width), std::max(1, size_px.height)};
-    impl_->dpi_scale = platform::DpiHelpers::GetWindowDpiScale(hwnd);
+    impl_->dpi_scale = win32::DpiHelpers::GetWindowDpiScale(hwnd);
 
     auto dc_res = gfx.CreateD2DContext();
     if (!dc_res) {
@@ -386,21 +383,20 @@ core::Status FrostedGlassWindow::Bind(GraphicsDevice& gfx, HWND hwnd, core::PxSi
         &impl_->swap_chain);
     if (FAILED(hr)) {
         return std::unexpected(
-            platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateSwapChainForComposition failed"));
+            win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateSwapChainForComposition failed"));
     }
 
-    PEEK_TRY(impl_->BindSwapChainTarget());
+    ISODESK_TRY(impl_->BindSwapChainTarget());
 
     if (!impl_->TryInitWinRtFrostedTree()) {
-        // Fallback plain DirectComposition so headless benchmarks still succeed cleanly.
         IDCompositionDevice* dcomp = gfx.DCompDevice();
         hr = dcomp->CreateTargetForHwnd(hwnd, TRUE, &impl_->fallback_target);
         if (FAILED(hr)) {
-            return std::unexpected(platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateTargetForHwnd failed"));
+            return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateTargetForHwnd failed"));
         }
         hr = dcomp->CreateVisual(&impl_->fallback_visual);
         if (FAILED(hr)) {
-            return std::unexpected(platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateVisual failed"));
+            return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateVisual failed"));
         }
         impl_->fallback_visual->SetContent(impl_->swap_chain.Get());
         impl_->fallback_target->SetRoot(impl_->fallback_visual.Get());
@@ -426,10 +422,10 @@ core::Status FrostedGlassWindow::Resize(core::PxSize size_px) {
         DXGI_FORMAT_UNKNOWN,
         0);
     if (FAILED(hr)) {
-        return std::unexpected(platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "ResizeBuffers failed"));
+        return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "ResizeBuffers failed"));
     }
 
-    PEEK_TRY(impl_->BindSwapChainTarget());
+    ISODESK_TRY(impl_->BindSwapChainTarget());
 
     if (impl_->has_live_blur && impl_->root_container && impl_->content_visual) {
         const winrt::Windows::Foundation::Numerics::float2 fsize{
@@ -502,11 +498,11 @@ core::Status FrostedGlassWindow::EndDrawAndPresent(bool vsync) noexcept {
     }
     HRESULT hr = impl_->d2d_context->EndDraw();
     if (FAILED(hr)) {
-        return std::unexpected(platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "D2D EndDraw failed"));
+        return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "D2D EndDraw failed"));
     }
     hr = impl_->swap_chain->Present(vsync ? 1U : 0U, 0U);
     if (FAILED(hr)) {
-        return std::unexpected(platform::HrToError(hr, core::ErrorDomain::GraphicsD3D, "DXGI Present failed"));
+        return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "DXGI Present failed"));
     }
     if (!impl_->has_live_blur && impl_->gfx != nullptr && impl_->gfx->DCompDevice() != nullptr) {
         impl_->gfx->DCompDevice()->Commit();
@@ -517,6 +513,5 @@ core::Status FrostedGlassWindow::EndDrawAndPresent(bool vsync) noexcept {
 core::PxSize FrostedGlassWindow::SizePx() const noexcept { return impl_->size_px; }
 float FrostedGlassWindow::DpiScale() const noexcept { return impl_->dpi_scale; }
 ID2D1DeviceContext* FrostedGlassWindow::D2DContext() const noexcept { return impl_->d2d_context.Get(); }
-bool FrostedGlassWindow::HasLiveBackdropBlur() const noexcept { return impl_->has_live_blur; }
 
-} // namespace peek::render
+} // namespace isodesk::render
