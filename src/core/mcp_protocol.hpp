@@ -2,12 +2,13 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-namespace peek::core {
+namespace isodesk::core {
 
 enum class JsonKind : std::uint8_t {
     Null = 0,
@@ -36,9 +37,6 @@ struct JsonValue {
     [[nodiscard]] static JsonValue MakeArray(std::vector<JsonValue> items = {});
     [[nodiscard]] static JsonValue MakeObject(std::vector<std::pair<std::string, JsonValue>> fields = {});
 
-    [[nodiscard]] bool IsNull() const noexcept { return kind == JsonKind::Null; }
-    [[nodiscard]] bool IsBool() const noexcept { return kind == JsonKind::Bool; }
-    [[nodiscard]] bool IsNumber() const noexcept { return kind == JsonKind::Number; }
     [[nodiscard]] bool IsString() const noexcept { return kind == JsonKind::String; }
     [[nodiscard]] bool IsArray() const noexcept { return kind == JsonKind::Array; }
     [[nodiscard]] bool IsObject() const noexcept { return kind == JsonKind::Object; }
@@ -54,7 +52,7 @@ struct JsonValue {
 
 struct McpIncomingRequest {
     bool has_id{false};
-    std::string id_raw_json{"null"}; // Preserves exact JSON literal ("1", "\"abc\"", etc.)
+    std::string id_raw_json{"null"};
     std::string method;
     JsonValue params;
 };
@@ -64,6 +62,12 @@ struct McpToolCallResult {
     std::string text_utf8;
     std::string image_base64;
     std::string image_mime_type{"image/jpeg"};
+};
+
+struct ToolSpec {
+    std::string name;
+    std::string description;
+    std::string input_schema_json;
 };
 
 class McpProtocol {
@@ -80,7 +84,9 @@ public:
 
     [[nodiscard]] static std::string BuildPongResponse(std::string_view id_raw_json);
 
-    [[nodiscard]] static std::string BuildToolsListResponse(std::string_view id_raw_json);
+    [[nodiscard]] static std::string BuildToolsListResponse(
+        std::string_view id_raw_json,
+        std::span<const ToolSpec> specs);
 
     [[nodiscard]] static std::string BuildToolCallResponse(
         std::string_view id_raw_json,
@@ -92,4 +98,4 @@ public:
         std::string_view message_utf8);
 };
 
-} // namespace peek::core
+} // namespace isodesk::core

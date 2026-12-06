@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace peek::core {
+namespace isodesk::core {
 
 struct SpringParams {
     float stiffness{340.0f};
@@ -32,15 +32,6 @@ public:
         velocity_ = 0.0f;
         settled_ = true;
     }
-
-    void AddVelocity(float delta_velocity) noexcept {
-        velocity_ += delta_velocity;
-        if (std::abs(velocity_) > params_.velocity_epsilon) {
-            settled_ = false;
-        }
-    }
-
-    void SetParams(SpringParams params) noexcept { params_ = params; }
 
     // Semi-implicit Euler with sub-stepping for unconditional stability at any refresh rate.
     bool Step(float dt_seconds) noexcept {
@@ -71,8 +62,6 @@ public:
     }
 
     [[nodiscard]] constexpr float Value() const noexcept { return value_; }
-    [[nodiscard]] constexpr float Target() const noexcept { return target_; }
-    [[nodiscard]] constexpr float Velocity() const noexcept { return velocity_; }
     [[nodiscard]] constexpr bool IsSettled() const noexcept { return settled_; }
 
 private:
@@ -83,4 +72,4 @@ private:
     bool settled_{true};
 };
 
-} // namespace peek::core
+} // namespace isodesk::core

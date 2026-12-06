@@ -1,11 +1,13 @@
+#include "app/tool_catalog.hpp"
 #include "core/log.hpp"
-#include "platform/agent_ipc.hpp"
-#include "platform/agent_seat_broker.hpp"
-#include "platform/encoding.hpp"
-#include "platform/mxc_ffi_loader.hpp"
-#include "platform/win32_raii.hpp"
+#include "host/acl_ledger.hpp"
+#include "host/seat_broker.hpp"
 #include "render/graphics_device.hpp"
 #include "ui/agent_pip_card.hpp"
+#include "ui/pip_controller.hpp"
+#include "win32/sddl_pipe.hpp"
+#include "win32/utf8.hpp"
+#include "win32/win32_raii.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -13,7 +15,9 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wtsapi32.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -35,10 +39,56 @@ constexpr UINT_PTR kCmdReleaseSeat = 1003;
 constexpr UINT_PTR kCmdExitHost = 1004;
 constexpr UINT_PTR kCmdTogglePauseAi = 1005;
 
+class BrokerPipAdapter final : public isodesk::ui::PipController {
+public:
+    explicit BrokerPipAdapter(isodesk::host::SeatBroker& broker) noexcept : broker_(broker) {}
+
+    [[nodiscard]] isodesk::core::AgentSeatStatusSnapshot GetStatusSnapshot() const override {
+        return broker_.GetStatusSnapshot();
+    }
+    [[nodiscard]] bool IsAwaitingHumanHelp() const noexcept override {
+        return broker_.IsAwaitingHumanHelp();
+    }
+    [[nodiscard]] bool IsAiPausedByHuman() const noexcept override {
+        return broker_.IsAiPausedByHuman();
+    }
+    void SetAiPausedByHuman(bool paused) noexcept override {
+        broker_.SetAiPausedByHuman(paused);
+    }
+    void CompleteHumanHelp(bool cancelled) noexcept override {
+        broker_.CompleteHumanHelp(cancelled);
+    }
+    void SetPipStreamingActive(bool active) noexcept override {
+        broker_.SetPipStreamingActive(active);
+    }
+    void RequestImmediateFrameRefreshAsync() override {
+        broker_.RequestImmediateFrameRefreshAsync();
+    }
+    void ReleaseSeatAsync() override {
+        broker_.ReleaseSeatAsync();
+    }
+    void ForwardHumanInputAsync(const isodesk::core::JsonValue& input_cmd) override {
+        broker_.ForwardHumanInputAsync(input_cmd);
+    }
+    [[nodiscard]] bool ReadLatestFrameIfUpdated(
+        std::uint64_t& in_out_seq,
+        std::uint32_t& out_width,
+        std::uint32_t& out_height,
+        std::vector<std::uint8_t>& out_bgra,
+        isodesk::core::PxPoint& out_last_action,
+        std::uint64_t& out_last_action_seq) const override {
+        return broker_.FrameRing().ReadLatestFrameIfUpdated(
+            in_out_seq, out_width, out_height, out_bgra, out_last_action, out_last_action_seq);
+    }
+
+private:
+    isodesk::host::SeatBroker& broker_;
+};
+
 std::wstring GetIsoDeskAppDataDir() {
     PWSTR raw = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw != nullptr) {
-        peek::platform::UniqueCoTaskMem<wchar_t> guard(raw);
+        isodesk::win32::UniqueCoTaskMem<wchar_t> guard(raw);
         std::filesystem::path p = std::filesystem::path(raw) / L"IsoDesk";
         std::error_code ec;
         std::filesystem::create_directories(p, ec);
@@ -48,45 +98,14 @@ std::wstring GetIsoDeskAppDataDir() {
 }
 
 LONG WINAPI CrashFailSafeFilter(EXCEPTION_POINTERS* /*ex_info*/) noexcept {
-    peek::platform::AgentSeatBroker::ShutdownGlobalFailSafe();
+    isodesk::host::SeatBroker::ShutdownGlobalFailSafe();
     return EXCEPTION_EXECUTE_HANDLER;
-}
-
-void SpawnOutOfProcessSeatGuard() noexcept {
-    wchar_t self_buf[MAX_PATH * 2]{};
-    const DWORD len = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
-    if (len == 0 || len >= std::size(self_buf)) {
-        return;
-    }
-    const std::filesystem::path guard_exe = std::filesystem::path(self_buf).parent_path() / L"IsoDeskGuard.exe";
-    std::error_code ec;
-    if (!std::filesystem::exists(guard_exe, ec)) {
-        return;
-    }
-    std::wstring cmd = std::format(L"\"{}\" {}", guard_exe.wstring(), GetCurrentProcessId());
-    std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
-    cmd_mut.push_back(L'\0');
-
-    STARTUPINFOW si{.cb = sizeof(si)};
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(
-            guard_exe.c_str(),
-            cmd_mut.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            nullptr,
-            &si,
-            &pi)) {
-        if (pi.hThread != nullptr) CloseHandle(pi.hThread);
-        if (pi.hProcess != nullptr) CloseHandle(pi.hProcess);
-    }
 }
 
 class IsoDeskTrayHost {
 public:
+    IsoDeskTrayHost() : broker_(&isodesk::app::BuildDesktopToolRegistry), pip_adapter_(broker_) {}
+
     ~IsoDeskTrayHost() {
         RemoveTrayIcon();
         broker_.StopServer();
@@ -120,21 +139,20 @@ public:
             return false;
         }
 
-        // Start Named Pipe MCP Broker IMMEDIATELY (< 1 ms) before GPU/WinRT initialization
-        // so auto-launched IsoDeskMcp clients never race or time out!
+        // Start Named Pipe Broker before GPU/WinRT init so auto-launched `IsoDeskMcp` clients connect in < 1 ms.
         if (!broker_.StartServer(hwnd_, kWmAgentSeatUpdated)) {
             return false;
         }
 
         if (auto st = gfx_.Initialize(); !st) {
-            peek::core::LogError("GraphicsDevice init failed: " + st.error().Format());
+            isodesk::core::LogError("GraphicsDevice init failed: " + st.error().Format());
             return false;
         }
 
         taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
-        if (auto st = pip_.Create(instance_, gfx_, broker_); !st) {
-            peek::core::LogError("AgentPipCard init failed: " + st.error().Format());
+        if (auto st = pip_.Create(instance_, gfx_, pip_adapter_); !st) {
+            isodesk::core::LogError("AgentPipCard init failed: " + st.error().Format());
             return false;
         }
         pip_ready_ = true;
@@ -188,7 +206,7 @@ private:
                 const UINT ev = LOWORD(lp);
                 if (ev == WM_LBUTTONUP) {
                     const auto snap = broker_.GetStatusSnapshot();
-                    if (snap.state != peek::core::AgentSeatState::Stopped) {
+                    if (snap.state != isodesk::core::AgentSeatState::Stopped) {
                         pip_.ToggleVisible();
                     } else {
                         ShowTrayContextMenu();
@@ -218,11 +236,11 @@ private:
         nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
 
         const auto snap = broker_.GetStatusSnapshot();
-        std::wstring tip = snap.state == peek::core::AgentSeatState::Stopped
+        std::wstring tip = snap.state == isodesk::core::AgentSeatState::Stopped
             ? L"IsoDesk · 隔离桌面待命"
-            : peek::platform::Utf8ToWide(std::format(
+            : isodesk::win32::Utf8ToWide(std::format(
                   "IsoDesk · {} (S{})",
-                  peek::core::AgentSeatModel::StateLabelZh(snap.state),
+                  isodesk::core::AgentSeatModel::StateLabelZh(snap.state),
                   snap.session_id));
         wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
 
@@ -244,49 +262,49 @@ private:
     }
 
     void ShowTrayContextMenu() noexcept {
-        HMENU menu = CreatePopupMenu();
-        if (menu == nullptr) return;
+        isodesk::win32::UniqueHmenu menu(CreatePopupMenu());
+        if (!menu) return;
 
         const auto snap = broker_.GetStatusSnapshot();
-        const bool active = (snap.state != peek::core::AgentSeatState::Stopped);
+        const bool active = (snap.state != isodesk::core::AgentSeatState::Stopped);
 
         const std::wstring status_line = active
-            ? peek::platform::Utf8ToWide(std::format(
+            ? isodesk::win32::Utf8ToWide(std::format(
                   "状态: {} · 会话 S{}",
-                  peek::core::AgentSeatModel::StateLabelZh(snap.state),
+                  isodesk::core::AgentSeatModel::StateLabelZh(snap.state),
                   snap.session_id))
             : L"状态: 空闲待命 (0% CPU)";
-        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, status_line.c_str());
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu.get(), MF_STRING | MF_DISABLED | MF_GRAYED, 0, status_line.c_str());
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
 
         AppendMenuW(
-            menu,
+            menu.get(),
             MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
             kCmdTogglePip,
             pip_.IsVisible() ? L"隐藏画中画小窗" : L"显示画中画小窗");
         AppendMenuW(
-            menu,
+            menu.get(),
             MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
             kCmdExpandTakeover,
             L"放大查看 / 操作窗口");
         AppendMenuW(
-            menu,
+            menu.get(),
             MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
             kCmdTogglePauseAi,
             broker_.IsAiPausedByHuman() ? L"▶ 恢复 AI 自动操作" : L"⏸ 暂停 AI 操作（人工独占）");
         AppendMenuW(
-            menu,
+            menu.get(),
             MF_STRING | (active ? 0U : (MF_DISABLED | MF_GRAYED)),
             kCmdReleaseSeat,
             L"立即销毁隔离会话");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdExitHost, L"退出 IsoDesk");
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu.get(), MF_STRING, kCmdExitHost, L"退出 IsoDesk");
 
         POINT pt{};
         GetCursorPos(&pt);
         SetForegroundWindow(hwnd_);
         const UINT cmd = TrackPopupMenu(
-            menu,
+            menu.get(),
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             pt.x,
             pt.y,
@@ -294,7 +312,7 @@ private:
             hwnd_,
             nullptr);
         PostMessageW(hwnd_, WM_NULL, 0, 0);
-        DestroyMenu(menu);
+        menu.reset();
 
         if (cmd == kCmdTogglePip) {
             pip_.ToggleVisible();
@@ -317,9 +335,10 @@ private:
     bool tray_added_{false};
     bool pip_ready_{false};
 
-    peek::render::GraphicsDevice gfx_;
-    peek::platform::AgentSeatBroker broker_;
-    peek::ui::AgentPipCard pip_;
+    isodesk::render::GraphicsDevice gfx_;
+    isodesk::host::SeatBroker broker_;
+    BrokerPipAdapter pip_adapter_;
+    isodesk::ui::AgentPipCard pip_;
 };
 
 } // namespace
@@ -331,7 +350,7 @@ int WINAPI wWinMain(
     _In_ int /*cmd_show*/) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // Prevent recursion if ever invoked inside a non-console isolated Agent Session
+    // Prevent recursion if ever invoked inside a non-console isolated Agent Session.
     DWORD my_sess = 0;
     if (ProcessIdToSessionId(GetCurrentProcessId(), &my_sess)) {
         const DWORD console_sess = WTSGetActiveConsoleSessionId();
@@ -341,8 +360,7 @@ int WINAPI wWinMain(
         }
     }
 
-    // Ensure IsoDesk UI host ONLY runs on the interactive user window station (WinSta0),
-    // never on an invisible background service window station!
+    // Ensure the UI host only runs on the interactive user window station (`WinSta0`).
     HWINSTA winsta = GetProcessWindowStation();
     if (winsta != nullptr) {
         wchar_t ws_name[64]{};
@@ -355,23 +373,23 @@ int WINAPI wWinMain(
     }
 
     SetUnhandledExceptionFilter(&CrashFailSafeFilter);
-    std::atexit(&peek::platform::AgentSeatBroker::ShutdownGlobalFailSafe);
+    std::atexit(&isodesk::host::SeatBroker::ShutdownGlobalFailSafe);
     (void)OleInitialize(nullptr);
 
-    const std::wstring mutex_name = peek::platform::Utf8ToWide(
-        std::format("Local\\IsoDesk_SingleHost_{}", peek::platform::AgentIpc::QueryCurrentUserSidUtf8()));
-    peek::platform::UniqueHandle single_mutex(CreateMutexW(nullptr, TRUE, mutex_name.c_str()));
+    const std::wstring mutex_name = isodesk::win32::Utf8ToWide(
+        std::format("Local\\IsoDesk_SingleHost_{}", isodesk::win32::SddlPipe::QueryCurrentUserSidUtf8()));
+    isodesk::win32::UniqueHandle single_mutex(CreateMutexW(nullptr, TRUE, mutex_name.c_str()));
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         OleUninitialize();
         return 0;
     }
 
-    peek::platform::MxcFfiRuntime::RecoverStaleAgentSeatOnStartup();
+    isodesk::host::AclLedger::RecoverStaleAgentSeatOnStartup();
     const std::wstring app_dir = GetIsoDeskAppDataDir();
-    peek::core::Logger::Instance().SetLogFile(peek::platform::WideToUtf8(app_dir + L"\\isodesk.log"));
-    peek::core::LogInfo("IsoDesk lightweight Tray + PiP host starting...");
+    isodesk::core::Logger::Instance().SetLogFile(isodesk::win32::WideToUtf8(app_dir + L"\\isodesk.log"));
+    isodesk::core::LogInfo("IsoDesk lightweight Tray + PiP host starting...");
 
-    SpawnOutOfProcessSeatGuard();
+    isodesk::host::AclLedger::SpawnProcessSeatGuard();
 
     IsoDeskTrayHost host;
     if (!host.Initialize(instance)) {

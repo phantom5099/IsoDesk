@@ -4,7 +4,7 @@
 
 #include <windows.h>
 
-namespace peek::platform {
+namespace isodesk::win32 {
 
 class DpiHelpers {
 public:
@@ -44,4 +44,4 @@ public:
     }
 };
 
-} // namespace peek::platform
+} // namespace isodesk::win32

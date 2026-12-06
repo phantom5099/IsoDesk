@@ -8,10 +8,9 @@
 
 #include <memory>
 
-namespace peek::render {
+namespace isodesk::render {
 
-// Hardware-accelerated true frosted glass (real-time GPU HostBackdropBrush + GaussianBlur + Saturation)
-// clipped to an exact rounded rectangle with ZERO DWM grey fallback box.
+// Real-time GPU `HostBackdropBrush` + GaussianBlur + rounded geometric clip without DWM's grey border box.
 class FrostedGlassWindow {
 public:
     FrostedGlassWindow();
@@ -38,11 +37,10 @@ public:
     [[nodiscard]] core::PxSize SizePx() const noexcept;
     [[nodiscard]] float DpiScale() const noexcept;
     [[nodiscard]] ID2D1DeviceContext* D2DContext() const noexcept;
-    [[nodiscard]] bool HasLiveBackdropBlur() const noexcept;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace peek::render
+} // namespace isodesk::render

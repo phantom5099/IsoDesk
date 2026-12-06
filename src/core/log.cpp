@@ -5,17 +5,15 @@
 #include <fstream>
 #include <mutex>
 
-namespace peek::core {
+namespace isodesk::core {
 
 namespace {
 
 std::mutex g_log_mutex;
 std::ofstream g_log_stream;
-LogLevel g_min_level = LogLevel::Info;
 
 constexpr std::string_view LevelTag(LogLevel level) noexcept {
     switch (level) {
-        case LogLevel::Trace: return "TRACE";
         case LogLevel::Info: return "INFO";
         case LogLevel::Warn: return "WARN";
         case LogLevel::Error: return "ERROR";
@@ -38,16 +36,8 @@ void Logger::SetLogFile(const std::string& utf8_path) {
     g_log_stream.open(utf8_path, std::ios::out | std::ios::app);
 }
 
-void Logger::SetMinLevel(LogLevel level) noexcept {
-    std::scoped_lock lock(g_log_mutex);
-    g_min_level = level;
-}
-
 void Logger::Write(LogLevel level, std::string_view message) {
     std::scoped_lock lock(g_log_mutex);
-    if (static_cast<std::uint8_t>(level) < static_cast<std::uint8_t>(g_min_level)) {
-        return;
-    }
     if (!g_log_stream.is_open()) {
         return;
     }
@@ -57,4 +47,4 @@ void Logger::Write(LogLevel level, std::string_view message) {
     g_log_stream.flush();
 }
 
-} // namespace peek::core
+} // namespace isodesk::core
