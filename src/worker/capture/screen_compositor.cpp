@@ -93,11 +93,36 @@ bool ScreenCompositor::CaptureAndEncode(
             continue;
         }
 
-        // Probe responsiveness BEFORE `PrintWindow` so hung startup windows skip `WM_PRINT` in <= 80ms (`S-W01`).
+        // Probe responsiveness once up front so out-of-band providers and GDI fallback stay non-blocking (`S-W01`).
         const bool responsive = win32::IsWindowResponsive(hwnd, 80U);
-        bool pw_varied = false;
 
-        if (responsive) {
+        WindowCaptureContext wctx{};
+        wctx.hwnd = hwnd;
+        wctx.window = &(*it);
+        wctx.total_windows = physical_windows.size();
+        wctx.host_fallback_mode = host_fallback_mode_;
+        wctx.is_responsive = responsive;
+        wctx.content_captured = false;
+        wctx.annotate_som = annotate_som;
+        wctx.high_priority_capture = encode_jpeg;
+        wctx.wic = wic_.Get();
+        wctx.canvas_bgra = phys_px;
+        wctx.canvas_w = phys_w;
+        wctx.canvas_h = phys_h;
+        wctx.viewport_rect = {ox, oy, out_w, out_h};
+        wctx.out_full_bleed_doc_rect = &active_cdp_doc_rect_;
+
+        bool forbid_gdi = false;
+        for (const auto& provider : providers_) {
+            if (provider->ForbidsGdiPrint(wctx)) {
+                forbid_gdi = true;
+            }
+            if (provider->TryCapture(wctx, CaptureStage::PreGdi)) {
+                any_meaningful_window = true;
+            }
+        }
+
+        if (!wctx.content_captured && !forbid_gdi && responsive) {
             const int ww = std::clamp(it->bounds_px.width, 16, phys_w);
             const int wh = std::clamp(it->bounds_px.height, 16, phys_h);
             const int local_in_x = std::min(24, ww / 4);
@@ -124,7 +149,7 @@ bool ScreenCompositor::CaptureAndEncode(
                 if (PrintWindow(hwnd, win_dc.get(), PW_RENDERFULLCONTENT) &&
                     HasNonBlackRegion(wpx, ww, wh, 0, 0, ww, wh)) {
                     got_non_black = true;
-                } else {
+                } else if (win32::IsWindowResponsive(hwnd, 50U)) {
                     std::memset(win_bits, 0, static_cast<std::size_t>(ww) * wh * 4U);
                     if (PrintWindow(hwnd, win_dc.get(), 0) &&
                         HasNonBlackRegion(wpx, ww, wh, 0, 0, ww, wh)) {
@@ -133,33 +158,19 @@ bool ScreenCompositor::CaptureAndEncode(
                 }
 
                 if (got_non_black) {
-                    pw_varied = HasVariedVisualContent(wpx, ww, wh, local_in_x, local_in_y, local_in_w, local_in_h);
+                    const bool pw_varied = HasVariedVisualContent(
+                        wpx, ww, wh, local_in_x, local_in_y, local_in_w, local_in_h);
                     (void)BitBlt(phys_dc.get(), it->bounds_px.x, it->bounds_px.y, ww, wh, win_dc.get(), 0, 0, SRCCOPY);
                     if (pw_varied) {
+                        wctx.content_captured = true;
                         any_meaningful_window = true;
                     }
                 }
             }
         }
 
-        WindowCaptureContext wctx{};
-        wctx.hwnd = hwnd;
-        wctx.window = &(*it);
-        wctx.total_windows = physical_windows.size();
-        wctx.host_fallback_mode = host_fallback_mode_;
-        wctx.is_responsive = responsive;
-        wctx.content_captured = pw_varied;
-        wctx.annotate_som = annotate_som;
-        wctx.high_priority_capture = encode_jpeg;
-        wctx.wic = wic_.Get();
-        wctx.canvas_bgra = phys_px;
-        wctx.canvas_w = phys_w;
-        wctx.canvas_h = phys_h;
-        wctx.viewport_rect = {ox, oy, out_w, out_h};
-        wctx.out_full_bleed_doc_rect = &active_cdp_doc_rect_;
-
         for (const auto& provider : providers_) {
-            if (provider->TryCapture(wctx)) {
+            if (provider->TryCapture(wctx, CaptureStage::PostGdi)) {
                 any_meaningful_window = true;
             }
         }

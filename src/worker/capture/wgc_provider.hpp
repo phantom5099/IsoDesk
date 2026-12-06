@@ -6,7 +6,7 @@ namespace isodesk::worker {
 
 class WgcFrameProvider final : public WindowFrameProvider {
 public:
-    [[nodiscard]] bool TryCapture(WindowCaptureContext& ctx) noexcept override;
+    [[nodiscard]] bool TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept override;
 
 private:
     int fail_streak_{0};

@@ -50,19 +50,53 @@ std::string GlShmFrameProvider::Initialize(std::string_view profile_dir_utf8) no
     return win32::WideToUtf8(gl_bin.wstring());
 }
 
-bool GlShmFrameProvider::TryCapture(WindowCaptureContext& ctx) noexcept {
+bool GlShmFrameProvider::ForbidsGdiPrint(const WindowCaptureContext& ctx) const noexcept {
+    if (ctx.window == nullptr) {
+        return false;
+    }
+    // OpenGL swapchains never render into GDI `WM_PRINT`, and `PrintWindow` stalls 5s if the render loop is busy.
+    const std::string_view cls = ctx.window->class_utf8;
+    if (cls == "SDL_app" || cls == "GLFW30" || cls == "LWJGL") {
+        return true;
+    }
+    if (view_) {
+        const auto* ext_hdr = static_cast<const core::AgentExternalFrameHeader*>(view_.get());
+        const std::uint32_t cap_pid = ext_hdr->pid;
+        const std::uint64_t cap_hwnd = ext_hdr->hwnd_id;
+        if (ext_hdr->captured_seq > 0ULL &&
+            (cap_pid != 0U || cap_hwnd != 0ULL) &&
+            (cap_pid == 0U || cap_pid == ctx.window->pid) &&
+            (cap_hwnd == 0ULL || cap_hwnd == ctx.window->hwnd_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GlShmFrameProvider::TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept {
     if (ctx.content_captured || !view_ || ctx.window == nullptr) {
+        return false;
+    }
+    const bool known_gl_window = ForbidsGdiPrint(ctx);
+    const CaptureStage expected_stage = known_gl_window ? CaptureStage::PreGdi : CaptureStage::PostGdi;
+    if (stage != expected_stage) {
         return false;
     }
 
     auto* base = static_cast<std::uint8_t*>(view_.get());
     auto* ext_hdr = reinterpret_cast<core::AgentExternalFrameHeader*>(base);
+    if (ext_hdr->pid != 0U && ext_hdr->pid != ctx.window->pid) {
+        return false;
+    }
+
     const std::uint64_t next_req = ext_hdr->request_seq + 1ULL;
     ext_hdr->request_seq = next_req;
     MemoryBarrier();
 
-    // Bound wait tightly when the window is unresponsive (`!ctx.is_responsive`) so startup loading never stalls.
-    const int max_wait_iters = !ctx.is_responsive ? 6 : (ctx.high_priority_capture ? 35 : 14);
+    // Limit speculative `PostGdi` probes to 1 tick while giving known GL windows full frame budget (`S-W01`, `R-01`).
+    const int max_wait_iters = !known_gl_window
+        ? 1
+        : (!ctx.is_responsive ? 6 : (ctx.high_priority_capture ? 35 : 14));
     for (int wait_i = 0; wait_i < max_wait_iters && ext_hdr->captured_seq != next_req; ++wait_i) {
         Sleep(5);
     }

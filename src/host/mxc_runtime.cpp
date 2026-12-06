@@ -35,12 +35,10 @@ struct AbiNativeStdio {
 MxcProcessHandle::MxcProcessHandle(
     void* raw_sandbox,
     void (*free_fn)(void*),
-    int (*kill_fn)(void*),
-    int (*try_wait_fn)(void*, std::int32_t*, std::int32_t*, std::int32_t*)) noexcept
+    int (*kill_fn)(void*)) noexcept
     : raw_(raw_sandbox)
     , free_fn_(free_fn)
-    , kill_fn_(kill_fn)
-    , try_wait_fn_(try_wait_fn) {}
+    , kill_fn_(kill_fn) {}
 
 MxcProcessHandle::~MxcProcessHandle() {
     Reset();
@@ -49,8 +47,7 @@ MxcProcessHandle::~MxcProcessHandle() {
 MxcProcessHandle::MxcProcessHandle(MxcProcessHandle&& other) noexcept
     : raw_(std::exchange(other.raw_, nullptr))
     , free_fn_(std::exchange(other.free_fn_, nullptr))
-    , kill_fn_(std::exchange(other.kill_fn_, nullptr))
-    , try_wait_fn_(std::exchange(other.try_wait_fn_, nullptr)) {}
+    , kill_fn_(std::exchange(other.kill_fn_, nullptr)) {}
 
 MxcProcessHandle& MxcProcessHandle::operator=(MxcProcessHandle&& other) noexcept {
     if (this != &other) {
@@ -58,27 +55,13 @@ MxcProcessHandle& MxcProcessHandle::operator=(MxcProcessHandle&& other) noexcept
         raw_ = std::exchange(other.raw_, nullptr);
         free_fn_ = std::exchange(other.free_fn_, nullptr);
         kill_fn_ = std::exchange(other.kill_fn_, nullptr);
-        try_wait_fn_ = std::exchange(other.try_wait_fn_, nullptr);
     }
     return *this;
 }
 
-bool MxcProcessHandle::IsRunning() const noexcept {
-    if (raw_ == nullptr || try_wait_fn_ == nullptr) {
-        return false;
-    }
-    std::int32_t exit_code = 0;
-    std::int32_t running = 0;
-    std::int32_t timed_out = 0;
-    if (try_wait_fn_(raw_, &exit_code, &running, &timed_out) != 0) {
-        return false;
-    }
-    return running != 0;
-}
-
 void MxcProcessHandle::Reset() noexcept {
     if (raw_ != nullptr) {
-        if (IsRunning() && kill_fn_ != nullptr) {
+        if (kill_fn_ != nullptr) {
             (void)kill_fn_(raw_);
         }
         if (free_fn_ != nullptr) {
@@ -112,7 +95,6 @@ bool MxcRuntime::EnsureLoaded() noexcept {
     fn_exec_state_aware_ = reinterpret_cast<decltype(fn_exec_state_aware_)>(GetProcAddress(m, "mxc_exec_state_aware_json"));
     fn_take_stdio_ = reinterpret_cast<decltype(fn_take_stdio_)>(GetProcAddress(m, "mxc_sandbox_take_native_stdio"));
     fn_close_pipe_ = reinterpret_cast<decltype(fn_close_pipe_)>(GetProcAddress(m, "mxc_native_pipe_close"));
-    fn_try_wait_ = reinterpret_cast<decltype(fn_try_wait_)>(GetProcAddress(m, "mxc_sandbox_try_wait"));
     fn_kill_ = reinterpret_cast<decltype(fn_kill_)>(GetProcAddress(m, "mxc_sandbox_kill"));
     fn_sandbox_free_ = reinterpret_cast<decltype(fn_sandbox_free_)>(GetProcAddress(m, "mxc_sandbox_free"));
 
@@ -202,7 +184,6 @@ core::Result<MxcProvisionInfo> MxcRuntime::ProvisionIsolationSession() {
     if (const core::JsonValue* meta = result_obj->Find("metadata"); meta != nullptr) {
         info.agent_user_name = meta->GetString("agentUserName");
         info.agent_user_sid = meta->GetString("agentUserSid");
-        info.ephemeral_workspace_path = meta->GetString("ephemeralWorkspacePath");
     }
     if (info.sandbox_id.empty() || info.agent_user_sid.empty()) {
         return std::unexpected(core::Error::Make(
@@ -282,7 +263,7 @@ core::Result<MxcProcessHandle> MxcRuntime::SpawnWorkerInSession(
         }
     }
 
-    return MxcProcessHandle(raw_sb, fn_sandbox_free_, fn_kill_, fn_try_wait_);
+    return MxcProcessHandle(raw_sb, fn_sandbox_free_, fn_kill_);
 }
 
 void MxcRuntime::StopAndDeprovisionSession(std::string_view sandbox_id) noexcept {

@@ -227,13 +227,18 @@ core::AgentSeatStatusSnapshot SeatBroker::GetStatusSnapshot() const {
 }
 
 bool SeatBroker::IsWorkerProcessAliveLocked() const noexcept {
-    if (mxc_worker_proc_) {
-        return mxc_worker_proc_.IsRunning();
+    if (!worker_pipe_) {
+        return false;
+    }
+    // Check kernel pipe endpoint liveness directly; avoids MXC service lock contention during post-logon init.
+    DWORD avail = 0;
+    if (!PeekNamedPipe(worker_pipe_.get(), nullptr, 0, nullptr, &avail, nullptr)) {
+        return false;
     }
     if (fallback_worker_proc_) {
         return WaitForSingleObject(fallback_worker_proc_.get(), 0) == WAIT_TIMEOUT;
     }
-    return false;
+    return true;
 }
 
 core::Status SeatBroker::EnsureSeatLocked(

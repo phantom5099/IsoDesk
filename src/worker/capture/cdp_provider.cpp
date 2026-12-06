@@ -402,13 +402,14 @@ CdpFrameProvider::CdpFrameProvider(std::string_view profile_dir_utf8)
 
 CdpFrameProvider::~CdpFrameProvider() = default;
 
-bool CdpFrameProvider::TryCapture(WindowCaptureContext& ctx) noexcept {
+bool CdpFrameProvider::TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept {
     if (ctx.window == nullptr || ctx.window->class_utf8 != "Chrome_WidgetWin_1" || ctx.wic == nullptr) {
         return false;
     }
 
     const bool full_bleed_pip = (ctx.total_windows == 1U && !ctx.annotate_som);
-    if (ctx.content_captured && !full_bleed_pip) {
+    const CaptureStage expected_stage = full_bleed_pip ? CaptureStage::PreGdi : CaptureStage::PostGdi;
+    if (stage != expected_stage || (ctx.content_captured && !full_bleed_pip)) {
         return false;
     }
 

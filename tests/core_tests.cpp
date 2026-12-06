@@ -8,9 +8,12 @@
 #include "core/types.hpp"
 #include "host/host_tools.hpp"
 #include "win32/frame_ring.hpp"
+#include "win32/utf8.hpp"
+#include "worker/capture/gl_shm_provider.hpp"
 #include "worker/display/display_viewport.hpp"
 #include "worker/process/process_manager.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -302,6 +305,112 @@ void TestFrameRingPerSlotConsistency() {
     EXPECT_TRUE(!fs::exists(ring_file, ec));
 }
 
+void TestGlShmPreGdiCaptureAndGdiBypass() {
+    using namespace isodesk;
+    namespace fs = std::filesystem;
+
+    const fs::path temp_dir = fs::temp_directory_path() /
+        (L"isodesk_gl_test_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    fs::create_directories(temp_dir, ec);
+
+    struct WindowGuard {
+        HWND hwnd{nullptr};
+        ~WindowGuard() {
+            if (hwnd != nullptr) {
+                DestroyWindow(hwnd);
+            }
+        }
+    } wnd{CreateWindowExW(0, L"STATIC", L"gl_test", WS_POPUP, 4, 6, 16, 16, nullptr, nullptr, nullptr, nullptr)};
+    EXPECT_TRUE(wnd.hwnd != nullptr);
+
+    {
+        worker::GlShmFrameProvider provider;
+        const std::string gl_path = provider.Initialize(win32::WideToUtf8(temp_dir.wstring()));
+        EXPECT_TRUE(!gl_path.empty());
+
+        win32::UniqueHandle hf(CreateFileW(
+            win32::Utf8ToWide(gl_path).c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr));
+        win32::UniqueHandle hm(CreateFileMappingW(hf.get(), nullptr, PAGE_READWRITE, 0, 0, nullptr));
+        win32::UniqueMappedView view(MapViewOfFile(hm.get(), FILE_MAP_ALL_ACCESS, 0, 0, core::kExternalFrameTotalBytes));
+        EXPECT_TRUE(static_cast<bool>(view));
+
+        const auto hwnd_id = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(wnd.hwnd));
+        auto* hdr = static_cast<core::AgentExternalFrameHeader*>(view.get());
+
+        core::AgentWindowSummary gl_win{};
+        gl_win.hwnd_id = hwnd_id;
+        gl_win.pid = 4242U;
+        gl_win.class_utf8 = "SDL_app";
+        gl_win.bounds_px = {4, 6, 16, 16};
+
+        core::AgentWindowSummary gdi_win = gl_win;
+        gdi_win.pid = 7777U;
+        gdi_win.hwnd_id = 0x7777ULL;
+        gdi_win.class_utf8 = "Notepad";
+
+        std::vector<std::uint32_t> canvas(32U * 32U, 0U);
+        worker::WindowCaptureContext ctx{};
+        ctx.hwnd = wnd.hwnd;
+        ctx.window = &gdi_win;
+        ctx.is_responsive = true;
+        ctx.high_priority_capture = true;
+        ctx.canvas_bgra = canvas.data();
+        ctx.canvas_w = 32;
+        ctx.canvas_h = 32;
+
+        // Standard GDI windows must short-circuit `PreGdi` in 0ms without polling `Sleep(5)` (`R-01`).
+        const auto t0 = std::chrono::steady_clock::now();
+        EXPECT_TRUE(!provider.ForbidsGdiPrint(ctx));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
+        const auto gdi_pre_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(gdi_pre_ms < 25);
+
+        auto* px = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(view.get()) + sizeof(core::AgentExternalFrameHeader));
+        std::fill_n(px, 16U * 16U, 0x002288EEU);
+        hdr->pid = 4242U;
+        hdr->hwnd_id = hwnd_id;
+        hdr->width = 16U;
+        hdr->height = 16U;
+        hdr->stride_bytes = 64U;
+        hdr->captured_seq = 1ULL;
+        MemoryBarrier();
+
+        ctx.is_responsive = false;
+        ctx.window = &gl_win;
+        EXPECT_TRUE(provider.ForbidsGdiPrint(ctx));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PostGdi));
+
+        // Custom-class C++ OpenGL apps with an active `gl_frame.bin` producer also promote to `PreGdi`.
+        core::AgentWindowSummary custom_gl_win = gl_win;
+        custom_gl_win.class_utf8 = "CustomEngineWnd";
+        ctx.window = &custom_gl_win;
+        EXPECT_TRUE(provider.ForbidsGdiPrint(ctx));
+
+        core::AgentWindowSummary wrong_owner = gdi_win;
+        ctx.window = &wrong_owner;
+        EXPECT_TRUE(!provider.ForbidsGdiPrint(ctx));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PostGdi));
+
+        ctx.window = &gl_win;
+        EXPECT_TRUE(provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
+        EXPECT_TRUE(ctx.content_captured);
+        EXPECT_TRUE(canvas[static_cast<std::size_t>(6) * 32U + 4U] == 0xFF2288EEU);
+    }
+
+    fs::remove_all(temp_dir, ec);
+    EXPECT_TRUE(!fs::exists(temp_dir, ec));
+}
+
 } // namespace
 
 int main() {
@@ -311,6 +420,7 @@ int main() {
     TestDisplayViewportGeometry();
     TestUiaPruningAndIsolatedAppArgs();
     TestFrameRingPerSlotConsistency();
+    TestGlShmPreGdiCaptureAndGdiBypass();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All iso_core unit tests passed.\n";

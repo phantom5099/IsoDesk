@@ -15,7 +15,8 @@ public:
     ~GlShmFrameProvider() override = default;
 
     [[nodiscard]] std::string Initialize(std::string_view profile_dir_utf8) noexcept;
-    [[nodiscard]] bool TryCapture(WindowCaptureContext& ctx) noexcept override;
+    [[nodiscard]] bool ForbidsGdiPrint(const WindowCaptureContext& ctx) const noexcept override;
+    [[nodiscard]] bool TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept override;
 
 private:
     win32::UniqueHandle file_;

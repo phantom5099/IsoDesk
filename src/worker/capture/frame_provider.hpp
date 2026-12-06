@@ -30,10 +30,19 @@ struct WindowCaptureContext {
     core::PxRect* out_full_bleed_doc_rect{nullptr};
 };
 
+enum class CaptureStage : std::uint8_t {
+    PreGdi,
+    PostGdi,
+};
+
 class WindowFrameProvider {
 public:
     virtual ~WindowFrameProvider() = default;
-    [[nodiscard]] virtual bool TryCapture(WindowCaptureContext& ctx) noexcept = 0;
+    [[nodiscard]] virtual bool ForbidsGdiPrint(const WindowCaptureContext& ctx) const noexcept {
+        (void)ctx;
+        return false;
+    }
+    [[nodiscard]] virtual bool TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept = 0;
 };
 
 [[nodiscard]] inline bool HasNonBlackRegion(

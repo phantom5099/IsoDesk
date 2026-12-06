@@ -52,7 +52,7 @@ void DisplayViewport::Initialize(
                 wchar_t cls[64]{};
                 GetClassNameW(hwnd, cls, 64);
                 if (wcscmp(cls, L"ConsoleWindowClass") == 0) {
-                    ShowWindow(hwnd, SW_HIDE);
+                    ShowWindowAsync(hwnd, SW_HIDE);
                 }
                 return TRUE;
             },

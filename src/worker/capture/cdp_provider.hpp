@@ -13,7 +13,7 @@ public:
     explicit CdpFrameProvider(std::string_view profile_dir_utf8);
     ~CdpFrameProvider() override;
 
-    [[nodiscard]] bool TryCapture(WindowCaptureContext& ctx) noexcept override;
+    [[nodiscard]] bool TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept override;
 
 private:
     struct ClientImpl;

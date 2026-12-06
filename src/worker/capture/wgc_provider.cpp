@@ -15,8 +15,8 @@
 
 namespace isodesk::worker {
 
-bool WgcFrameProvider::TryCapture(WindowCaptureContext& ctx) noexcept {
-    if (ctx.content_captured || !ctx.is_responsive || ctx.window == nullptr) {
+bool WgcFrameProvider::TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept {
+    if (stage != CaptureStage::PostGdi || ctx.content_captured || !ctx.is_responsive || ctx.window == nullptr) {
         return false;
     }
     // Trip headless WGC circuit breaker after 2 consecutive empty captures to avoid 180ms poll waste.
