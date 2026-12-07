@@ -99,7 +99,27 @@ struct CoTaskMemDeleter {
     }
 };
 
+struct FindChangeDeleter {
+    void operator()(HANDLE h) const noexcept {
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+            FindCloseChangeNotification(h);
+        }
+    }
+};
+
 using UniqueHandle = std::unique_ptr<void, HandleDeleter>;
+using UniqueChangeNotify = std::unique_ptr<void, FindChangeDeleter>;
+
+[[nodiscard]] inline UniqueChangeNotify OpenDirectoryChangeNotify(
+    const wchar_t* dir_path,
+    BOOL watch_subtree,
+    DWORD notify_filter) noexcept {
+    if (dir_path == nullptr || dir_path[0] == L'\0') {
+        return {};
+    }
+    HANDLE h = FindFirstChangeNotificationW(dir_path, watch_subtree, notify_filter);
+    return UniqueChangeNotify(h == INVALID_HANDLE_VALUE ? nullptr : h);
+}
 using UniqueHicon = std::unique_ptr<HICON__, HiconDeleter>;
 using UniqueHbitmap = std::unique_ptr<HBITMAP__, GdiObjectDeleter>;
 using UniqueGdiObject = std::unique_ptr<void, GdiObjectDeleter>;

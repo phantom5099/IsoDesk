@@ -1,6 +1,7 @@
 #include "worker/rpc_engine.hpp"
 
 #include "core/agent_seat_model.hpp"
+#include "win32/window_probe.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,7 @@ void WorkerRpcEngine::RefreshPipFrameOnly(win32::FileBackedFrameRing& frame_ring
     if (!frame_ring.IsOpen()) return;
     try {
         const auto phys_wins = uia_.EnumerateWindows({}, process_.TrackedPids(), host_fallback_mode_);
+        SyncForegroundFocusInIsolationSession(phys_wins);
         viewport_.SyncOriginFromWindows(phys_wins);
         const core::PxPoint org = viewport_.Origin();
         const core::PxSize log_sz = viewport_.LogicalSize();
@@ -78,6 +80,43 @@ void WorkerRpcEngine::RefreshPipFrameOnly(win32::FileBackedFrameRing& frame_ring
             false,
             unused_b64);
     } catch (...) {
+    }
+}
+
+void WorkerRpcEngine::SyncPipStreamTargetFps(std::uint32_t target_fps) noexcept {
+    compositor_.SyncStreamTargetFps(target_fps);
+}
+
+void WorkerRpcEngine::SyncForegroundFocusInIsolationSession(
+    std::span<const core::AgentWindowSummary> phys_wins) noexcept {
+    // Strictly restricted to `IsolationSession` (`!host_fallback_mode_`) so host `Session 1` focus is never touched.
+    if (host_fallback_mode_) {
+        return;
+    }
+    std::uint64_t top_id = 0ULL;
+    for (const auto& w : phys_wins) {
+        HWND cand = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(w.hwnd_id));
+        if (cand != nullptr && IsWindow(cand) && !IsIconic(cand)) {
+            top_id = w.hwnd_id;
+            break;
+        }
+    }
+    if (top_id == 0ULL) {
+        last_activated_hwnd_id_ = 0ULL;
+        return;
+    }
+    if (top_id == last_activated_hwnd_id_) {
+        return;
+    }
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(top_id));
+    if (!win32::IsWindowResponsive(hwnd, 40U)) {
+        return;
+    }
+    last_activated_hwnd_id_ = top_id;
+    input_.SetLastRootWindow(hwnd);
+    if (GetForegroundWindow() != hwnd) {
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
     }
 }
 
@@ -120,6 +159,7 @@ core::JsonValue WorkerRpcEngine::HandleObserve(
     const std::string win_filter = req.GetString("window_filter");
 
     const auto all_phys_wins = uia_.EnumerateWindows({}, process_.TrackedPids(), host_fallback_mode_);
+    SyncForegroundFocusInIsolationSession(all_phys_wins);
     viewport_.SyncOriginFromWindows(all_phys_wins);
     const auto filtered_phys_wins = win_filter.empty()
         ? all_phys_wins

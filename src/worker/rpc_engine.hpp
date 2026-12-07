@@ -26,8 +26,11 @@ public:
         win32::FileBackedFrameRing& frame_ring);
 
     void RefreshPipFrameOnly(win32::FileBackedFrameRing& frame_ring) noexcept;
+    void SyncPipStreamTargetFps(std::uint32_t target_fps) noexcept;
 
 private:
+    void SyncForegroundFocusInIsolationSession(std::span<const core::AgentWindowSummary> phys_wins) noexcept;
+
     [[nodiscard]] core::JsonValue HandleHello(const core::JsonValue& req);
     [[nodiscard]] core::JsonValue HandleLaunchApp(
         const core::JsonValue& req,
@@ -43,6 +46,7 @@ private:
         win32::FileBackedFrameRing& frame_ring);
 
     bool host_fallback_mode_{false};
+    std::uint64_t last_activated_hwnd_id_{0};
     DisplayViewport viewport_;
     ProcessManager process_;
     UiaInspector uia_;

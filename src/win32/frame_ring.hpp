@@ -5,12 +5,15 @@
 #include "win32/win32_raii.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace isodesk::win32 {
+
+using FrameSlotWriterFn = std::move_only_function<bool(std::uint8_t* dst_bgra, std::uint32_t dst_stride_bytes)>;
+using FrameViewConsumerFn = std::move_only_function<void(const core::FrameViewDescriptor& view)>;
 
 class FileBackedFrameRing {
 public:
@@ -24,10 +27,21 @@ public:
     void Close() noexcept;
     [[nodiscard]] bool IsOpen() const noexcept { return static_cast<bool>(view_); }
 
-    void SetPipStreamingRequested(bool requested) noexcept;
-    [[nodiscard]] bool IsPipStreamingRequested() const noexcept;
+    void SetPipTargetFps(std::uint32_t target_fps) noexcept;
+    [[nodiscard]] std::uint32_t PipTargetFps() const noexcept;
+
+    void SetSessionId(std::uint32_t session_id) noexcept;
+    [[nodiscard]] std::uint32_t SessionId() const noexcept;
+    [[nodiscard]] std::uint64_t LatestFrameSeq() const noexcept;
 
     void WriteActionMarker(std::int32_t x, std::int32_t y) noexcept;
+
+    [[nodiscard]] bool WriteFrameDirect(
+        std::uint32_t width,
+        std::uint32_t height,
+        core::AgentSeatState state,
+        std::string_view status_utf8,
+        FrameSlotWriterFn writer) noexcept;
 
     void WriteFrameBgra(
         const void* src_bgra,
@@ -37,13 +51,12 @@ public:
         core::AgentSeatState state,
         std::string_view status_utf8) noexcept;
 
-    [[nodiscard]] bool ReadLatestFrameIfUpdated(
+    [[nodiscard]] bool ViewLatestFrameIfUpdated(
+        std::uint64_t& in_out_epoch,
         std::uint64_t& in_out_seq,
-        std::uint32_t& out_width,
-        std::uint32_t& out_height,
-        std::vector<std::uint8_t>& out_bgra,
         core::PxPoint& out_last_action,
-        std::uint64_t& out_last_action_seq) const;
+        std::uint64_t& out_last_action_seq,
+        FrameViewConsumerFn consumer) const;
 
 private:
     mutable std::mutex mutex_;

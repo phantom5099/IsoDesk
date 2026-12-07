@@ -47,6 +47,7 @@ public:
 
     static void ClearPersistedSeatFailSafe() noexcept;
     static void RecoverStaleAgentSeatOnStartup() noexcept;
+    static void RemoveExchangeDirectoryCleanly(std::string_view dir_utf8) noexcept;
     [[nodiscard]] static bool QueryLiveExternalSeat(ExternalSeatMirrorInfo& out_info) noexcept;
 };
 

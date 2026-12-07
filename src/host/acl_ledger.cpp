@@ -546,10 +546,28 @@ void AclLedger::RecoverStaleAgentSeatOnStartup() noexcept {
             RevokeSingleFolderAccessForSid(a, agent_sid);
         }
         if (!exchange_dir.empty()) {
-            std::filesystem::remove_all(win32::Utf8ToWide(exchange_dir), ec);
+            RemoveExchangeDirectoryCleanly(exchange_dir);
         }
     }
     std::filesystem::remove(bak, ec);
+}
+
+void AclLedger::RemoveExchangeDirectoryCleanly(std::string_view dir_utf8) noexcept {
+    if (dir_utf8.empty()) {
+        return;
+    }
+    const std::filesystem::path dir_path(win32::Utf8ToWide(dir_utf8));
+    std::error_code ec;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!std::filesystem::exists(dir_path, ec)) {
+            return;
+        }
+        std::filesystem::remove_all(dir_path, ec);
+        if (!std::filesystem::exists(dir_path, ec)) {
+            return;
+        }
+        Sleep(35);
+    }
 }
 
 bool AclLedger::QueryLiveExternalSeat(ExternalSeatMirrorInfo& out_info) noexcept {

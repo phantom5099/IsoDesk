@@ -2,6 +2,7 @@
 
 #include "win32/utf8.hpp"
 
+#include <algorithm>
 #include <cwchar>
 #include <format>
 #include <string>
@@ -10,21 +11,26 @@ namespace isodesk::ui {
 
 namespace {
 
-void DrawFramelessDropShadow(ID2D1DeviceContext* dc, float w, float h, float radius) noexcept {
-    win32::ComPtr<ID2D1SolidColorBrush> sh;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.16f), &sh);
-    if (!sh) return;
+void DrawFramelessDropShadow(
+    ID2D1DeviceContext* dc,
+    ID2D1SolidColorBrush* brush,
+    float w,
+    float h,
+    float radius) noexcept {
+    if (brush == nullptr) return;
+    brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.16f));
     for (int layer = 5; layer >= 1; --layer) {
         const float sp = static_cast<float>(layer) * 2.3f;
         const float yo = static_cast<float>(layer) * 1.8f;
-        sh->SetOpacity(0.115f - static_cast<float>(layer) * 0.018f);
+        brush->SetOpacity(0.115f - static_cast<float>(layer) * 0.018f);
         dc->FillRoundedRectangle(
             D2D1::RoundedRect(
                 D2D1::RectF(-sp, -sp + yo, w + sp, h + sp + yo),
                 radius + sp * 0.35f,
                 radius + sp * 0.35f),
-            sh.Get());
+            brush);
     }
+    brush->SetOpacity(1.0f);
 }
 
 void ConfigureSingleLineFormat(IDWriteTextFormat* fmt, bool center_horiz) noexcept {
@@ -93,9 +99,44 @@ core::Status PipPainter::EnsureTextFormats(render::GraphicsDevice& gfx) {
     return {};
 }
 
+void PipPainter::EnsureDeviceResources(ID2D1DeviceContext* dc, float scrim_h) noexcept {
+    if (dc != bound_dc_) {
+        solid_brush_.Reset();
+        frame_brush_.Reset();
+        scrim_grad_brush_.Reset();
+        cached_scrim_h_ = 0.0f;
+        bound_dc_ = dc;
+    }
+    if (!solid_brush_) {
+        (void)dc->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.92f), &solid_brush_);
+    }
+    if (!frame_brush_) {
+        D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR);
+        (void)dc->CreateBitmapBrush(nullptr, bprops, &frame_brush_);
+    }
+    if (!scrim_grad_brush_ || cached_scrim_h_ != scrim_h) {
+        scrim_grad_brush_.Reset();
+        const D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f)},
+            {1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)},
+        };
+        win32::ComPtr<ID2D1GradientStopCollection> gsc;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &gsc)) && gsc) {
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, scrim_h)),
+                    gsc.Get(),
+                    &scrim_grad_brush_))) {
+                cached_scrim_h_ = scrim_h;
+            }
+        }
+    }
+}
+
 void PipPainter::Paint(
     ID2D1DeviceContext* dc,
-    render::GraphicsDevice& gfx,
     const PipPaintState& st,
     float pad_shadow) {
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
@@ -104,80 +145,66 @@ void PipPainter::Paint(
     const float w = st.card_size_dip.width;
     const float h = st.card_size_dip.height;
     const float radius = st.expanded ? 12.0f : 10.5f;
+    const float scrim_h = st.expanded ? 46.0f : 34.0f;
 
-    DrawFramelessDropShadow(dc, w, h, radius);
+    EnsureDeviceResources(dc, scrim_h);
+    DrawFramelessDropShadow(dc, solid_brush_.Get(), w, h, radius);
 
     const D2D1_ROUNDED_RECT clip_rr = D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), radius, radius);
-    win32::ComPtr<ID2D1RoundedRectangleGeometry> clip_geom;
-    if (gfx.D2DFactory() != nullptr) {
-        (void)gfx.D2DFactory()->CreateRoundedRectangleGeometry(clip_rr, &clip_geom);
-    }
 
-    if (clip_geom) {
-        dc->PushLayer(
-            D2D1::LayerParameters1(
-                D2D1::InfiniteRect(),
-                clip_geom.Get(),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
-            nullptr);
-    }
+    // Single-pass hardware rounded-rect rasterization via `ID2D1BitmapBrush1` — zero offscreen `PushLayer` texture.
+    if (st.frame_bmp != nullptr && st.frame_w > 0 && st.frame_h > 0 && frame_brush_) {
+        const D2D1_SIZE_F bmp_dip = st.frame_bmp->GetSize();
+        if (bmp_dip.width > 0.0f && bmp_dip.height > 0.0f) {
+            frame_brush_->SetBitmap(st.frame_bmp);
+            frame_brush_->SetTransform(D2D1::Matrix3x2F::Scale(w / bmp_dip.width, h / bmp_dip.height));
+            dc->FillRoundedRectangle(clip_rr, frame_brush_.Get());
+            frame_brush_->SetBitmap(nullptr);
+        }
 
-    win32::ComPtr<ID2D1SolidColorBrush> brush;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.92f), &brush);
-
-    if (st.frame_bmp != nullptr && st.frame_w > 0 && st.frame_h > 0) {
-        dc->DrawBitmap(
-            st.frame_bmp,
-            D2D1::RectF(0.0f, 0.0f, w, h),
-            1.0f,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-
-        if (brush && st.last_action_px.x >= 0 && st.last_action_px.y >= 0 && st.ripple_progress < 1.0f) {
+        if (solid_brush_ && st.last_action_px.x >= 0 && st.last_action_px.y >= 0 && st.ripple_progress < 1.0f) {
             const float rx = (static_cast<float>(st.last_action_px.x) / static_cast<float>(st.frame_w)) * w;
             const float ry = (static_cast<float>(st.last_action_px.y) / static_cast<float>(st.frame_h)) * h;
             const float r_rip = (st.expanded ? 6.0f : 4.0f) + st.ripple_progress * (st.expanded ? 22.0f : 14.0f);
-            brush->SetColor(D2D1::ColorF(0.22f, 0.90f, 1.0f, (1.0f - st.ripple_progress) * 0.85f));
-            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rx, ry), r_rip, r_rip), brush.Get(), 1.8f);
+            solid_brush_->SetColor(D2D1::ColorF(0.22f, 0.90f, 1.0f, (1.0f - st.ripple_progress) * 0.85f));
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rx, ry), r_rip, r_rip), solid_brush_.Get(), 1.8f);
         }
-    } else if (brush) {
-        dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, h), brush.Get());
+    } else if (solid_brush_) {
+        solid_brush_->SetColor(D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.92f));
+        dc->FillRoundedRectangle(clip_rr, solid_brush_.Get());
         IDWriteTextFormat* bfmt = st.expanded ? btn_fmt_.Get() : btn_compact_fmt_.Get();
         if (bfmt != nullptr) {
-            brush->SetColor(D2D1::ColorF(0.82f, 0.86f, 0.92f, 0.80f));
+            solid_brush_->SetColor(D2D1::ColorF(0.82f, 0.86f, 0.92f, 0.80f));
             const wchar_t* msg = L"正在加载画面...";
-            dc->DrawText(msg, static_cast<UINT32>(wcslen(msg)), bfmt, D2D1::RectF(0.0f, 0.0f, w, h), brush.Get());
+            dc->DrawText(
+                msg,
+                static_cast<UINT32>(wcslen(msg)),
+                bfmt,
+                D2D1::RectF(0.0f, 0.0f, w, h),
+                solid_brush_.Get());
         }
     }
 
     // Keep top controls hidden unless hovered or human intervention is active so PiP stays unobstructed.
     const bool show_overlay = st.mouse_inside || st.awaiting_help || st.ai_paused;
-    if (show_overlay && brush) {
-        const float scrim_h = st.expanded ? 46.0f : 34.0f;
-        const D2D1_GRADIENT_STOP stops[2] = {
-            {0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f)},
-            {1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)},
-        };
-        win32::ComPtr<ID2D1GradientStopCollection> gsc;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &gsc)) && gsc) {
-            win32::ComPtr<ID2D1LinearGradientBrush> grad;
-            if (SUCCEEDED(dc->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, scrim_h)),
-                    gsc.Get(),
-                    &grad)) &&
-                grad) {
-                dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, scrim_h), grad.Get());
-            }
+    if (show_overlay && solid_brush_) {
+        if (scrim_grad_brush_) {
+            // Extend rounded rect below `scrim_h` where clamped gradient alpha is 0 so top corners match `clip_rr`
+            // without requiring an offscreen geometric clip layer.
+            dc->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, std::min(h, scrim_h + radius)), radius, radius),
+                scrim_grad_brush_.Get());
         }
 
         const float dot_x = st.expanded ? 14.0f : 11.0f;
         const float dot_y = st.expanded ? 20.5f : 16.0f;
         const float dot_r = st.expanded ? 4.0f : 3.2f;
         if (st.awaiting_help || st.ai_paused) {
-            brush->SetColor(D2D1::ColorF(1.0f, 0.72f, 0.20f, 0.98f));
+            solid_brush_->SetColor(D2D1::ColorF(1.0f, 0.72f, 0.20f, 0.98f));
         } else {
-            brush->SetColor(D2D1::ColorF(0.25f, 0.90f, 0.65f, 0.98f));
+            solid_brush_->SetColor(D2D1::ColorF(0.25f, 0.90f, 0.65f, 0.98f));
         }
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, dot_y), dot_r, dot_r), brush.Get());
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, dot_y), dot_r, dot_r), solid_brush_.Get());
 
         std::string label_utf8;
         if (st.expanded) {
@@ -195,13 +222,13 @@ void PipPainter::Paint(
         IDWriteTextFormat* tfmt = st.expanded ? title_fmt_.Get() : title_compact_fmt_.Get();
         const float max_r = st.expanded ? (st.btn_pause_or_resume_dip.x - 8.0f) : (st.btn_expand_dip.x - 6.0f);
         if (tfmt != nullptr && max_r > 24.0f) {
-            brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f));
+            solid_brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f));
             dc->DrawText(
                 wlabel.c_str(),
                 static_cast<UINT32>(wlabel.size()),
                 tfmt,
                 D2D1::RectF(st.expanded ? 24.0f : 18.0f, 0.0f, max_r, st.expanded ? 40.0f : 31.0f),
-                brush.Get(),
+                solid_brush_.Get(),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
@@ -215,25 +242,25 @@ void PipPainter::Paint(
                 pill_r,
                 pill_r);
             if (tone == 1) {
-                brush->SetColor(D2D1::ColorF(0.10f, 0.66f, 0.44f, hov ? 0.96f : 0.86f));
+                solid_brush_->SetColor(D2D1::ColorF(0.10f, 0.66f, 0.44f, hov ? 0.96f : 0.86f));
             } else if (tone == 2) {
-                brush->SetColor(D2D1::ColorF(0.85f, 0.50f, 0.10f, hov ? 0.95f : 0.84f));
+                solid_brush_->SetColor(D2D1::ColorF(0.85f, 0.50f, 0.10f, hov ? 0.95f : 0.84f));
             } else if (tone == 3) {
-                brush->SetColor(hov
+                solid_brush_->SetColor(hov
                     ? D2D1::ColorF(0.82f, 0.22f, 0.26f, 0.92f)
                     : D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.66f));
             } else {
-                brush->SetColor(D2D1::ColorF(0.08f, 0.10f, 0.14f, hov ? 0.86f : 0.66f));
+                solid_brush_->SetColor(D2D1::ColorF(0.08f, 0.10f, 0.14f, hov ? 0.86f : 0.66f));
             }
-            dc->FillRoundedRectangle(brr, brush.Get());
-            brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
+            dc->FillRoundedRectangle(brr, solid_brush_.Get());
+            solid_brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
             if (bfmt != nullptr) {
                 dc->DrawText(
                     txt,
                     static_cast<UINT32>(wcslen(txt)),
                     bfmt,
                     D2D1::RectF(r.x, r.y, r.x + r.width, r.y + r.height),
-                    brush.Get());
+                    solid_brush_.Get());
             }
         };
 
@@ -253,10 +280,6 @@ void PipPainter::Paint(
             draw_overlay_btn(st.btn_minimize_dip, L"—", 4, 0);
             draw_overlay_btn(st.btn_stop_seat_dip, L"×", 3, 3);
         }
-    }
-
-    if (clip_geom) {
-        dc->PopLayer();
     }
 }
 

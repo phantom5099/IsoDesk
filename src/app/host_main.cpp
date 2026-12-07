@@ -10,7 +10,6 @@
 #include "win32/win32_raii.hpp"
 
 #include <windows.h>
-#include <dwmapi.h>
 #include <knownfolders.h>
 #include <ole2.h>
 #include <shellapi.h>
@@ -19,11 +18,10 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -31,7 +29,6 @@ constexpr const wchar_t* kHostWndClass = L"IsoDeskTrayHostHiddenWnd";
 constexpr UINT kWmTrayCallback = WM_APP + 10;
 constexpr UINT kWmAgentSeatUpdated = WM_APP + 11;
 constexpr UINT kTrayIconId = 1;
-constexpr UINT_PTR kTimerMirrorWatch = 88;
 
 constexpr UINT_PTR kCmdTogglePip = 1001;
 constexpr UINT_PTR kCmdExpandTakeover = 1002;
@@ -58,8 +55,8 @@ public:
     void CompleteHumanHelp(bool cancelled) noexcept override {
         broker_.CompleteHumanHelp(cancelled);
     }
-    void SetPipStreamingActive(bool active) noexcept override {
-        broker_.SetPipStreamingActive(active);
+    void SetPipStreamingFps(std::uint32_t target_fps) noexcept override {
+        broker_.SetPipStreamingFps(target_fps);
     }
     void RequestImmediateFrameRefreshAsync() override {
         broker_.RequestImmediateFrameRefreshAsync();
@@ -70,15 +67,18 @@ public:
     void ForwardHumanInputAsync(const isodesk::core::JsonValue& input_cmd) override {
         broker_.ForwardHumanInputAsync(input_cmd);
     }
-    [[nodiscard]] bool ReadLatestFrameIfUpdated(
+    [[nodiscard]] bool ViewLatestFrameIfUpdated(
+        std::uint64_t& in_out_epoch,
         std::uint64_t& in_out_seq,
-        std::uint32_t& out_width,
-        std::uint32_t& out_height,
-        std::vector<std::uint8_t>& out_bgra,
         isodesk::core::PxPoint& out_last_action,
-        std::uint64_t& out_last_action_seq) const override {
-        return broker_.FrameRing().ReadLatestFrameIfUpdated(
-            in_out_seq, out_width, out_height, out_bgra, out_last_action, out_last_action_seq);
+        std::uint64_t& out_last_action_seq,
+        isodesk::ui::PipFrameViewConsumerFn consumer) override {
+        return broker_.ViewLatestFrameIfUpdated(
+            in_out_epoch,
+            in_out_seq,
+            out_last_action,
+            out_last_action_seq,
+            std::move(consumer));
     }
 
 private:
@@ -95,11 +95,6 @@ std::wstring GetIsoDeskAppDataDir() {
         return p.wstring();
     }
     return L".";
-}
-
-LONG WINAPI CrashFailSafeFilter(EXCEPTION_POINTERS* /*ex_info*/) noexcept {
-    isodesk::host::SeatBroker::ShutdownGlobalFailSafe();
-    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 class IsoDeskTrayHost {
@@ -158,14 +153,15 @@ public:
         pip_ready_ = true;
 
         AddOrUpdateTrayIcon();
-        SetTimer(hwnd_, kTimerMirrorWatch, 450, nullptr);
         broker_.PollExternalSeatMirror();
         pip_.OnBrokerStateUpdated();
         return true;
     }
 
-    bool IsAnimating() const noexcept { return pip_.IsAnimating(); }
-    void TickAnimation(float dt_sec) { (void)pip_.TickAnimation(dt_sec); }
+    [[nodiscard]] std::uint32_t DesiredRefreshHz() const noexcept { return pip_.DesiredRefreshHz(); }
+    [[nodiscard]] std::uint32_t ActiveMirrorOwnerPid() const noexcept { return broker_.ActiveMirrorOwnerPid(); }
+    void OnExternalSeatEvent() noexcept { broker_.PollExternalSeatMirror(); }
+    void TickFrame(float dt_sec) { (void)pip_.TickFrame(dt_sec); }
 
 private:
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
@@ -189,12 +185,6 @@ private:
         }
 
         switch (msg) {
-            case WM_TIMER:
-                if (wp == kTimerMirrorWatch) {
-                    broker_.PollExternalSeatMirror();
-                }
-                return 0;
-
             case kWmAgentSeatUpdated:
                 if (pip_ready_) {
                     pip_.OnBrokerStateUpdated();
@@ -372,8 +362,6 @@ int WINAPI wWinMain(
         }
     }
 
-    SetUnhandledExceptionFilter(&CrashFailSafeFilter);
-    std::atexit(&isodesk::host::SeatBroker::ShutdownGlobalFailSafe);
     (void)OleInitialize(nullptr);
 
     const std::wstring mutex_name = isodesk::win32::Utf8ToWide(
@@ -389,6 +377,7 @@ int WINAPI wWinMain(
     isodesk::core::Logger::Instance().SetLogFile(isodesk::win32::WideToUtf8(app_dir + L"\\isodesk.log"));
     isodesk::core::LogInfo("IsoDesk lightweight Tray + PiP host starting...");
 
+    // Out-of-process `IsoDeskGuard.exe` handles crash fail-safe cleanup without re-entering host mutexes.
     isodesk::host::AclLedger::SpawnProcessSeatGuard();
 
     IsoDeskTrayHost host;
@@ -397,33 +386,145 @@ int WINAPI wWinMain(
         return 1;
     }
 
-    MSG msg{};
+    isodesk::win32::UniqueChangeNotify ledger_dir_notify = isodesk::win32::OpenDirectoryChangeNotify(
+        app_dir.c_str(),
+        FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+
+    isodesk::win32::UniqueHandle frame_timer(CreateWaitableTimerExW(
+        nullptr,
+        nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS));
+    if (!frame_timer) {
+        frame_timer.reset(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    }
+
+    isodesk::win32::UniqueHandle watched_mirror_proc;
+    std::uint32_t watched_mirror_pid = 0U;
+    std::uint32_t armed_hz = 0U;
     auto prev_tick = std::chrono::steady_clock::now();
+    auto next_deadline = prev_tick;
+
+    auto schedule_next_frame_tick = [&](std::uint32_t hz, bool reset_phase) noexcept {
+        if (!frame_timer || hz == 0U) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto period = std::chrono::nanoseconds(1'000'000'000LL / hz);
+        if (reset_phase) {
+            next_deadline = now + period;
+        } else {
+            next_deadline += period;
+            if (next_deadline <= now) {
+                next_deadline = now + std::chrono::milliseconds(1);
+            }
+        }
+        const auto wait_100ns = std::max<LONGLONG>(
+            5000LL,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(next_deadline - now).count() / 100LL);
+        LARGE_INTEGER due{};
+        due.QuadPart = -wait_100ns;
+        SetWaitableTimer(frame_timer.get(), &due, 0, nullptr, nullptr, FALSE);
+    };
+
+    MSG msg{};
     for (;;) {
-        if (!host.IsAnimating()) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                goto exit_loop;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        const std::uint32_t desired_hz = host.DesiredRefreshHz();
+        if (desired_hz != armed_hz) {
+            armed_hz = desired_hz;
+            if (desired_hz == 0U) {
+                if (frame_timer) {
+                    CancelWaitableTimer(frame_timer.get());
+                }
+            } else {
+                prev_tick = std::chrono::steady_clock::now();
+                schedule_next_frame_tick(desired_hz, true);
+            }
+        }
+
+        const std::uint32_t cur_mirror_pid = host.ActiveMirrorOwnerPid();
+        if (cur_mirror_pid != watched_mirror_pid) {
+            watched_mirror_pid = cur_mirror_pid;
+            watched_mirror_proc.reset(
+                cur_mirror_pid != 0U ? OpenProcess(SYNCHRONIZE, FALSE, cur_mirror_pid) : nullptr);
+        }
+
+        HANDLE waits[3]{};
+        DWORD idx_timer = 0xFFFFFFFFUL;
+        DWORD idx_dir = 0xFFFFFFFFUL;
+        DWORD idx_proc = 0xFFFFFFFFUL;
+        DWORD wait_count = 0U;
+
+        if (armed_hz > 0U && frame_timer) {
+            idx_timer = wait_count;
+            waits[wait_count++] = frame_timer.get();
+        }
+        if (ledger_dir_notify) {
+            idx_dir = wait_count;
+            waits[wait_count++] = ledger_dir_notify.get();
+        }
+        if (watched_mirror_proc) {
+            idx_proc = wait_count;
+            waits[wait_count++] = watched_mirror_proc.get();
+        }
+
+        if (wait_count == 0U) {
             const BOOL ret = GetMessageW(&msg, nullptr, 0, 0);
             if (ret <= 0) {
                 break;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            prev_tick = std::chrono::steady_clock::now();
-            if (host.IsAnimating()) {
-                host.TickAnimation(1.0f / 60.0f);
-            }
-        } else {
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) {
-                    goto exit_loop;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            continue;
+        }
+
+        const DWORD wr = MsgWaitForMultipleObjectsEx(
+            wait_count,
+            waits,
+            INFINITE,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE);
+
+        if (idx_timer != 0xFFFFFFFFUL && wr == WAIT_OBJECT_0 + idx_timer) {
             const auto now = std::chrono::steady_clock::now();
-            const float dt = std::min(0.05f, std::chrono::duration<float>(now - prev_tick).count());
+            const float dt = std::clamp(
+                std::chrono::duration<float>(now - prev_tick).count(),
+                1.0f / 240.0f,
+                0.05f);
             prev_tick = now;
-            host.TickAnimation(dt > 0.0f ? dt : (1.0f / 60.0f));
-            DwmFlush();
+            host.TickFrame(dt);
+            const std::uint32_t post_hz = host.DesiredRefreshHz();
+            if (post_hz > 0U) {
+                const bool hz_changed = (post_hz != armed_hz);
+                armed_hz = post_hz;
+                schedule_next_frame_tick(post_hz, hz_changed);
+            } else if (armed_hz != 0U) {
+                armed_hz = 0U;
+                CancelWaitableTimer(frame_timer.get());
+            }
+        } else if (idx_dir != 0xFFFFFFFFUL && wr == WAIT_OBJECT_0 + idx_dir) {
+            if (!FindNextChangeNotification(ledger_dir_notify.get())) {
+                ledger_dir_notify.reset();
+            }
+            host.OnExternalSeatEvent();
+        } else if (idx_proc != 0xFFFFFFFFUL && wr == WAIT_OBJECT_0 + idx_proc) {
+            watched_mirror_proc.reset();
+            watched_mirror_pid = 0U;
+            host.OnExternalSeatEvent();
+        } else if (wr == WAIT_FAILED) {
+            // Defensively drop broken handles so `MsgWaitForMultipleObjectsEx` never busy-spins.
+            ledger_dir_notify.reset();
+            watched_mirror_proc.reset();
+            watched_mirror_pid = 0U;
         }
     }
 

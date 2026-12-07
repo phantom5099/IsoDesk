@@ -20,12 +20,15 @@ struct WindowCaptureContext {
     bool host_fallback_mode{false};
     bool is_responsive{true};
     bool content_captured{false};
+    bool unchanged_since_last_push{false};
+    bool allow_unchanged_skip{false};
     bool annotate_som{false};
     bool high_priority_capture{false};
     IWICImagingFactory* wic{nullptr};
     std::uint32_t* canvas_bgra{nullptr};
     int canvas_w{0};
     int canvas_h{0};
+    core::PxPoint canvas_origin{0, 0};
     core::PxRect viewport_rect{};
     core::PxRect* out_full_bleed_doc_rect{nullptr};
 };
@@ -38,7 +41,14 @@ enum class CaptureStage : std::uint8_t {
 class WindowFrameProvider {
 public:
     virtual ~WindowFrameProvider() = default;
+    virtual void SetStreamTargetFps(std::uint32_t target_fps) noexcept {
+        (void)target_fps;
+    }
     [[nodiscard]] virtual bool ForbidsGdiPrint(const WindowCaptureContext& ctx) const noexcept {
+        (void)ctx;
+        return false;
+    }
+    [[nodiscard]] virtual bool SupportsDirectViewportCapture(const WindowCaptureContext& ctx) const noexcept {
         (void)ctx;
         return false;
     }
