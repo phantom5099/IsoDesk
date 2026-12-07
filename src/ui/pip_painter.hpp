@@ -35,13 +35,21 @@ struct PipPaintState {
 class PipPainter {
 public:
     [[nodiscard]] core::Status EnsureTextFormats(render::GraphicsDevice& gfx);
-    void Paint(ID2D1DeviceContext* dc, render::GraphicsDevice& gfx, const PipPaintState& st, float pad_shadow);
+    void Paint(ID2D1DeviceContext* dc, const PipPaintState& st, float pad_shadow);
 
 private:
+    void EnsureDeviceResources(ID2D1DeviceContext* dc, float scrim_h) noexcept;
+
     win32::ComPtr<IDWriteTextFormat> title_fmt_;
     win32::ComPtr<IDWriteTextFormat> title_compact_fmt_;
     win32::ComPtr<IDWriteTextFormat> btn_fmt_;
     win32::ComPtr<IDWriteTextFormat> btn_compact_fmt_;
+
+    ID2D1DeviceContext* bound_dc_{nullptr};
+    win32::ComPtr<ID2D1SolidColorBrush> solid_brush_;
+    win32::ComPtr<ID2D1BitmapBrush1> frame_brush_;
+    win32::ComPtr<ID2D1LinearGradientBrush> scrim_grad_brush_;
+    float cached_scrim_h_{0.0f};
 };
 
 } // namespace isodesk::ui

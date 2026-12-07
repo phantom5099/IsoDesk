@@ -15,7 +15,6 @@ namespace isodesk::ui {
 namespace {
 
 constexpr const wchar_t* kAgentPipWndClass = L"IsoDeskAgentPipCardWnd";
-constexpr UINT_PTR kTimerPollFrame = 77;
 constexpr float kPadShadow = 14.0f;
 constexpr float kCompactBaseH = 162.0f;
 
@@ -63,10 +62,6 @@ std::string VkToChordName(WPARAM vk) {
 
 AgentPipCard::~AgentPipCard() {
     if (hwnd_ != nullptr && IsWindow(hwnd_)) {
-        if (poll_timer_active_) {
-            KillTimer(hwnd_, kTimerPollFrame);
-            poll_timer_active_ = false;
-        }
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
@@ -110,6 +105,17 @@ core::Status AgentPipCard::Create(
     surface_.SetDpiScale(dpi);
     ISODESK_TRY(surface_.Bind(gfx, hwnd_, {260, 200}));
     return painter_.EnsureTextFormats(gfx);
+}
+
+void AgentPipCard::SyncStreamingCadence() noexcept {
+    if (controller_ == nullptr) return;
+    const std::uint32_t fps = !visible_
+        ? core::kPipFpsHidden
+        : (expanded_ ? core::kPipFpsExpanded : core::kPipFpsCompact);
+    if (fps != active_stream_fps_) {
+        active_stream_fps_ = fps;
+        controller_->SetPipStreamingFps(fps);
+    }
 }
 
 void AgentPipCard::ApplyLayoutGeometry(bool expand_mode) {
@@ -179,6 +185,10 @@ void AgentPipCard::ApplyLayoutGeometry(bool expand_mode) {
         btn_expand_dip_ = {w - 93.0f, 6.0f, 38.0f, 20.0f};
         btn_pause_or_resume_dip_ = {};
     }
+
+    if (visible_) {
+        SyncStreamingCadence();
+    }
 }
 
 void AgentPipCard::ToggleVisible() {
@@ -196,36 +206,34 @@ void AgentPipCard::ShowCompact() {
         return;
     }
 
-    PollSharedFrame();
-    ApplyLayoutGeometry(false);
+    (void)PollSharedFrame();
     visible_ = true;
-    controller_->SetPipStreamingActive(true);
+    active_stream_fps_ = 0xFFFFFFFFU;
+    ApplyLayoutGeometry(false);
     controller_->RequestImmediateFrameRefreshAsync();
 
     pop_spring_.SnapTo(0.90f);
     pop_spring_.SetTarget(1.0f);
-    if (!poll_timer_active_) {
-        poll_timer_active_ = (SetTimer(hwnd_, kTimerPollFrame, 90, nullptr) != 0);
-    }
-    Render();
+    const core::PxSize sz = surface_.SizePx();
+    surface_.SetVisualTransform(0.90f, sz.width * 0.5f, sz.height * 0.5f, 0.28f);
+    Render(false);
     // Keep compact PiP strictly non-activating (`SWP_NOACTIVATE`) so host typing/focus is never interrupted.
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void AgentPipCard::PopupForHumanHelp() {
     if (hwnd_ == nullptr || controller_ == nullptr) return;
-    PollSharedFrame();
-    ApplyLayoutGeometry(true);
+    (void)PollSharedFrame();
     visible_ = true;
-    controller_->SetPipStreamingActive(true);
+    active_stream_fps_ = 0xFFFFFFFFU;
+    ApplyLayoutGeometry(true);
     controller_->RequestImmediateFrameRefreshAsync();
 
     pop_spring_.SnapTo(0.92f);
     pop_spring_.SetTarget(1.0f);
-    if (!poll_timer_active_) {
-        poll_timer_active_ = (SetTimer(hwnd_, kTimerPollFrame, 80, nullptr) != 0);
-    }
-    Render();
+    const core::PxSize sz = surface_.SizePx();
+    surface_.SetVisualTransform(0.92f, sz.width * 0.5f, sz.height * 0.5f, 0.42f);
+    Render(false);
     ShowWindow(hwnd_, SW_SHOWNORMAL);
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(hwnd_);
@@ -236,13 +244,8 @@ void AgentPipCard::Hide() noexcept {
     visible_ = false;
     expanded_ = false;
     mouse_inside_ = false;
-    if (poll_timer_active_ && hwnd_ != nullptr) {
-        KillTimer(hwnd_, kTimerPollFrame);
-        poll_timer_active_ = false;
-    }
-    if (controller_ != nullptr) {
-        controller_->SetPipStreamingActive(false);
-    }
+    hovered_btn_ = 0;
+    SyncStreamingCadence();
     if (hwnd_ != nullptr) {
         ShowWindow(hwnd_, SW_HIDE);
     }
@@ -252,102 +255,134 @@ void AgentPipCard::OnBrokerStateUpdated() {
     if (controller_ == nullptr) return;
     const auto snap = controller_->GetStatusSnapshot();
     if (snap.state == core::AgentSeatState::Stopped) {
-        seen_frame_seq_ = 0;
-        auto_shown_session_id_ = 0;
+        seen_epoch_id_ = 0ULL;
+        seen_frame_seq_ = 0ULL;
+        auto_shown_session_id_ = 0U;
         minimized_by_user_ = false;
+        seen_seat_id_.clear();
         frame_bmp_.Reset();
         Hide();
         return;
     }
+
+    if (!snap.seat_id_utf8.empty() && snap.seat_id_utf8 != seen_seat_id_) {
+        seen_seat_id_ = snap.seat_id_utf8;
+        seen_epoch_id_ = 0ULL;
+        seen_frame_seq_ = 0ULL;
+        frame_bmp_.Reset();
+    }
+
     if (snap.state == core::AgentSeatState::AwaitingHuman) {
         minimized_by_user_ = false;
         PopupForHumanHelp();
         return;
     }
-    if (!visible_ && snap.session_id != 0 &&
+    if (!visible_ && snap.session_id != 0U &&
         snap.session_id != auto_shown_session_id_ && !minimized_by_user_) {
         auto_shown_session_id_ = snap.session_id;
         ShowCompact();
         return;
     }
     if (visible_) {
-        PollSharedFrame();
-        Render();
+        SyncStreamingCadence();
+        (void)PollSharedFrame();
+        Render(false);
     }
 }
 
-bool AgentPipCard::IsAnimating() const noexcept {
-    return visible_ && (!pop_spring_.IsSettled() || ripple_progress_ < 1.0f);
+std::uint32_t AgentPipCard::DesiredRefreshHz() const noexcept {
+    if (!visible_) {
+        return core::kPipFpsHidden;
+    }
+    if (expanded_ || !pop_spring_.IsSettled() || ripple_progress_ < 1.0f) {
+        return core::kPipFpsExpanded;
+    }
+    return core::kPipFpsCompact;
 }
 
-bool AgentPipCard::TickAnimation(float dt_seconds) {
+bool AgentPipCard::TickFrame(float dt_seconds) {
     if (!visible_) return false;
-    bool changed = false;
+    bool dirty = PollSharedFrame();
+
     if (!pop_spring_.IsSettled()) {
         pop_spring_.Step(dt_seconds);
         const core::PxSize sz = surface_.SizePx();
-        const float sc = std::clamp(pop_spring_.Value(), 0.7f, 1.05f);
-        const float op = std::clamp((sc - 0.86f) / 0.14f, 0.0f, 1.0f);
-        surface_.SetVisualTransform(sc, sz.width * 0.5f, sz.height * 0.5f, op);
-        changed = true;
+        if (pop_spring_.IsSettled()) {
+            surface_.SetVisualTransform(1.0f, sz.width * 0.5f, sz.height * 0.5f, 1.0f);
+        } else {
+            const float sc = std::clamp(pop_spring_.Value(), 0.7f, 1.05f);
+            const float op = std::clamp((sc - 0.86f) / 0.14f, 0.0f, 1.0f);
+            surface_.SetVisualTransform(sc, sz.width * 0.5f, sz.height * 0.5f, op);
+        }
+        dirty = true;
     }
     if (ripple_progress_ < 1.0f) {
         ripple_progress_ = std::min(1.0f, ripple_progress_ + dt_seconds * 1.8f);
-        changed = true;
+        dirty = true;
     }
-    if (changed) {
-        Render();
+    if (dirty) {
+        Render(true);
     }
-    return changed;
+    return dirty;
 }
 
-void AgentPipCard::PollSharedFrame() {
-    if (controller_ == nullptr || gfx_ == nullptr) return;
-    std::uint32_t w = 0;
-    std::uint32_t h = 0;
-    core::PxPoint act{-1, -1};
-    std::uint64_t act_seq = 0;
-    const bool updated = controller_->ReadLatestFrameIfUpdated(
-        seen_frame_seq_,
-        w,
-        h,
-        frame_bgra_cache_,
-        act,
-        act_seq);
+bool AgentPipCard::PollSharedFrame() {
+    if (controller_ == nullptr || gfx_ == nullptr) return false;
+    ID2D1DeviceContext* dc = surface_.D2DContext();
+    if (dc == nullptr) return false;
 
+    const std::uint64_t prev_epoch = seen_epoch_id_;
+    core::PxPoint act{-1, -1};
+    std::uint64_t act_seq = 0ULL;
+    bool uploaded = false;
+    bool dim_changed = false;
+
+    const bool updated = controller_->ViewLatestFrameIfUpdated(
+        seen_epoch_id_,
+        seen_frame_seq_,
+        act,
+        act_seq,
+        [&](const core::FrameViewDescriptor& view) {
+            if (view.pixels_bgra == nullptr || view.width == 0U || view.height == 0U) {
+                return;
+            }
+            if (!frame_bmp_ || frame_w_ != view.width || frame_h_ != view.height) {
+                frame_bmp_.Reset();
+                D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                    96.0f,
+                    96.0f);
+                if (FAILED(dc->CreateBitmap(D2D1::SizeU(view.width, view.height), nullptr, 0, &props, &frame_bmp_))) {
+                    return;
+                }
+                frame_w_ = view.width;
+                frame_h_ = view.height;
+                dim_changed = true;
+            }
+            const D2D1_RECT_U dst_u = D2D1::RectU(0U, 0U, view.width, view.height);
+            if (SUCCEEDED(frame_bmp_->CopyFromMemory(&dst_u, view.pixels_bgra, view.stride_bytes))) {
+                uploaded = true;
+            }
+        });
+
+    bool dirty = false;
     if (act_seq != seen_action_seq_ && act.x >= 0 && act.y >= 0) {
         seen_action_seq_ = act_seq;
         last_action_px_ = act;
         ripple_progress_ = 0.0f;
+        dirty = true;
     }
 
-    if (!updated || w == 0 || h == 0) {
-        return;
-    }
-
-    ID2D1DeviceContext* dc = surface_.D2DContext();
-    if (dc == nullptr) return;
-
-    const bool dim_changed = (!frame_bmp_ || frame_w_ != w || frame_h_ != h);
-    if (dim_changed) {
+    if (prev_epoch != 0ULL && seen_epoch_id_ != prev_epoch && !updated) {
         frame_bmp_.Reset();
-        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_NONE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-            96.0f,
-            96.0f);
-        if (FAILED(dc->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, &props, &frame_bmp_))) {
-            return;
-        }
-        frame_w_ = w;
-        frame_h_ = h;
-        if (visible_) {
-            ApplyLayoutGeometry(expanded_);
-        }
+        dirty = true;
     }
 
-    const D2D1_RECT_U dst_u = D2D1::RectU(0, 0, w, h);
-    (void)frame_bmp_->CopyFromMemory(&dst_u, frame_bgra_cache_.data(), w * 4U);
+    if (dim_changed && visible_) {
+        ApplyLayoutGeometry(expanded_);
+    }
+    return dirty || (updated && uploaded);
 }
 
 bool AgentPipCard::MapDipToSeatPx(core::DipPoint pt, int& out_x, int& out_y) const noexcept {
@@ -372,7 +407,7 @@ bool AgentPipCard::MapDipToSeatPx(core::DipPoint pt, int& out_x, int& out_y) con
     return true;
 }
 
-void AgentPipCard::Render() {
+void AgentPipCard::Render(bool vsync) {
     if (!visible_ || controller_ == nullptr || gfx_ == nullptr) return;
     ID2D1DeviceContext* dc = surface_.BeginDraw();
     if (dc == nullptr) return;
@@ -395,8 +430,8 @@ void AgentPipCard::Render() {
     st.btn_stop_seat_dip = btn_stop_seat_dip_;
     st.btn_minimize_dip = btn_minimize_dip_;
 
-    painter_.Paint(dc, *gfx_, st, kPadShadow);
-    (void)surface_.EndDrawAndPresent(false);
+    painter_.Paint(dc, st, kPadShadow);
+    (void)surface_.EndDrawAndPresent(vsync);
 }
 
 LRESULT CALLBACK AgentPipCard::WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
@@ -433,16 +468,6 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                 return card_rc.Contains(pt) ? HTCLIENT : HTTRANSPARENT;
             }
 
-            case WM_TIMER:
-                if (wp == kTimerPollFrame && visible_) {
-                    PollSharedFrame();
-                    if (ripple_progress_ < 1.0f) {
-                        ripple_progress_ = std::min(1.0f, ripple_progress_ + 0.16f);
-                    }
-                    Render();
-                }
-                return 0;
-
             case WM_MOUSEMOVE: {
                 if (dragging_window_) {
                     POINT cur{};
@@ -474,7 +499,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                 if (!mouse_inside_ || new_hov != hovered_btn_) {
                     mouse_inside_ = true;
                     hovered_btn_ = new_hov;
-                    Render();
+                    Render(false);
                 }
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
                 TrackMouseEvent(&tme);
@@ -485,7 +510,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                 if (mouse_inside_ || hovered_btn_ != 0) {
                     mouse_inside_ = false;
                     hovered_btn_ = 0;
-                    Render();
+                    Render(false);
                 }
                 return 0;
 
@@ -513,7 +538,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                             controller_->SetAiPausedByHuman(!controller_->IsAiPausedByHuman());
                         }
                     }
-                    Render();
+                    Render(false);
                     return 0;
                 }
                 if (btn_expand_dip_.Contains(pt)) {
@@ -522,7 +547,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                     if (next_exp) {
                         SetForegroundWindow(hwnd_);
                     }
-                    Render();
+                    Render(false);
                     return 0;
                 }
 
@@ -549,7 +574,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                         {"x", core::JsonValue::MakeInt(sx)},
                         {"y", core::JsonValue::MakeInt(sy)},
                     }));
-                    Render();
+                    Render(false);
                 }
                 return 0;
             }
@@ -562,7 +587,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                     if (next_exp) {
                         SetForegroundWindow(hwnd_);
                     }
-                    Render();
+                    Render(false);
                     return 0;
                 }
                 int sx = 0;
@@ -612,7 +637,7 @@ LRESULT AgentPipCard::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
                         compact_pos_px_.y = old_rc.bottom - next_px.height;
                     }
                     ApplyLayoutGeometry(false);
-                    Render();
+                    Render(false);
                     return 0;
                 }
                 if (controller_ == nullptr) return 0;

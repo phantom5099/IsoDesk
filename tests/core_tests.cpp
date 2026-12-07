@@ -10,6 +10,7 @@
 #include "win32/frame_ring.hpp"
 #include "win32/utf8.hpp"
 #include "worker/capture/gl_shm_provider.hpp"
+#include "worker/capture/screen_compositor.hpp"
 #include "worker/display/display_viewport.hpp"
 #include "worker/process/process_manager.hpp"
 
@@ -280,6 +281,12 @@ void TestFrameRingPerSlotConsistency() {
         EXPECT_TRUE(writer.OpenOrCreate(ring_file.wstring(), true));
         EXPECT_TRUE(reader.OpenOrCreate(ring_file.wstring(), false));
 
+        writer.SetSessionId(12U);
+        reader.SetPipTargetFps(core::kPipFpsCompact);
+        EXPECT_TRUE(writer.PipTargetFps() == 30U);
+        reader.SetPipTargetFps(core::kPipFpsExpanded);
+        EXPECT_TRUE(writer.PipTargetFps() == 60U);
+
         const std::vector<std::uint32_t> frame_a(640U * 480U, 0xFF112233U);
         writer.WriteFrameBgra(frame_a.data(), 640U, 480U, 640U * 4U, core::AgentSeatState::AgentActive, "f1");
 
@@ -287,18 +294,59 @@ void TestFrameRingPerSlotConsistency() {
         writer.WriteFrameBgra(frame_b.data(), 1280U, 720U, 1280U * 4U, core::AgentSeatState::AgentActive, "f2");
         writer.WriteActionMarker(320, 180);
 
-        std::uint64_t seq = 0;
-        std::uint32_t w = 0;
-        std::uint32_t h = 0;
-        std::vector<std::uint8_t> out_bgra;
-        core::PxPoint act{-1, -1};
-        std::uint64_t act_seq = 0;
+        // Aborted direct write (returning false) must neither advance `frame_seq` nor flip away from `frame_b`.
+        EXPECT_TRUE(!writer.WriteFrameDirect(
+            800U, 600U, core::AgentSeatState::AgentActive, "aborted", [](std::uint8_t* dst, std::uint32_t) {
+                dst[0] = 0x99U;
+                return false;
+            }));
+        EXPECT_TRUE(writer.LatestFrameSeq() == 2ULL);
 
-        EXPECT_TRUE(reader.ReadLatestFrameIfUpdated(seq, w, h, out_bgra, act, act_seq));
-        EXPECT_TRUE(seq == 2ULL && w == 1280U && h == 720U);
-        EXPECT_TRUE(out_bgra.size() == 1280ULL * 720ULL * 4ULL);
+        std::uint64_t epoch = 0ULL;
+        std::uint64_t seq = 0ULL;
+        std::uint32_t w = 0U;
+        std::uint32_t h = 0U;
+        std::uint32_t sess = 0U;
+        std::uint32_t sample_px = 0U;
+        core::PxPoint act{-1, -1};
+        std::uint64_t act_seq = 0ULL;
+
+        EXPECT_TRUE(reader.ViewLatestFrameIfUpdated(
+            epoch, seq, act, act_seq, [&](const core::FrameViewDescriptor& view) {
+                w = view.width;
+                h = view.height;
+                sess = view.session_id;
+                if (view.pixels_bgra != nullptr) {
+                    sample_px = *reinterpret_cast<const std::uint32_t*>(view.pixels_bgra);
+                }
+            }));
+        EXPECT_TRUE(epoch != 0ULL && seq == 2ULL && w == 1280U && h == 720U && sess == 12U);
+        EXPECT_TRUE(sample_px == 0xFF445566U);
         EXPECT_TRUE(act.x == 320 && act.y == 180 && act_seq == 1ULL);
-        EXPECT_TRUE(!reader.ReadLatestFrameIfUpdated(seq, w, h, out_bgra, act, act_seq));
+        EXPECT_TRUE(!reader.ViewLatestFrameIfUpdated(epoch, seq, act, act_seq, {}));
+
+        const std::uint64_t first_epoch = epoch;
+        reader.Close();
+        writer.Close();
+
+        // Re-creating the ring starts a fresh `seat_epoch_id`; reader holding old `(first_epoch, seq=2)` must
+        // still accept frame #1 of the new seat instead of stalling on stale sequence numbers.
+        win32::FileBackedFrameRing writer2;
+        win32::FileBackedFrameRing reader2;
+        EXPECT_TRUE(writer2.OpenOrCreate(ring_file.wstring(), true));
+        EXPECT_TRUE(reader2.OpenOrCreate(ring_file.wstring(), false));
+        writer2.SetSessionId(15U);
+        writer2.WriteFrameBgra(frame_a.data(), 640U, 480U, 640U * 4U, core::AgentSeatState::AgentActive, "s2_f1");
+
+        EXPECT_TRUE(reader2.ViewLatestFrameIfUpdated(
+            epoch, seq, act, act_seq, [&](const core::FrameViewDescriptor& view) {
+                w = view.width;
+                h = view.height;
+                sess = view.session_id;
+                sample_px = *reinterpret_cast<const std::uint32_t*>(view.pixels_bgra);
+            }));
+        EXPECT_TRUE(epoch != first_epoch && seq == 1ULL && w == 640U && h == 480U && sess == 15U);
+        EXPECT_TRUE(sample_px == 0xFF112233U);
     }
 
     fs::remove(ring_file, ec);
@@ -343,6 +391,8 @@ void TestGlShmPreGdiCaptureAndGdiBypass() {
 
         const auto hwnd_id = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(wnd.hwnd));
         auto* hdr = static_cast<core::AgentExternalFrameHeader*>(view.get());
+        provider.SetStreamTargetFps(core::kPipFpsCompact);
+        EXPECT_TRUE(hdr->stream_target_fps == 30U);
 
         core::AgentWindowSummary gl_win{};
         gl_win.hwnd_id = hwnd_id;
@@ -365,7 +415,7 @@ void TestGlShmPreGdiCaptureAndGdiBypass() {
         ctx.canvas_w = 32;
         ctx.canvas_h = 32;
 
-        // Standard GDI windows must short-circuit `PreGdi` in 0ms without polling `Sleep(5)` (`R-01`).
+        // Standard GDI windows must short-circuit `PreGdi` in 0ms without polling (`R-01`).
         const auto t0 = std::chrono::steady_clock::now();
         EXPECT_TRUE(!provider.ForbidsGdiPrint(ctx));
         EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
@@ -373,27 +423,56 @@ void TestGlShmPreGdiCaptureAndGdiBypass() {
             std::chrono::steady_clock::now() - t0).count();
         EXPECT_TRUE(gdi_pre_ms < 25);
 
-        auto* px = reinterpret_cast<std::uint32_t*>(
-            static_cast<std::uint8_t*>(view.get()) + sizeof(core::AgentExternalFrameHeader));
-        std::fill_n(px, 16U * 16U, 0x002288EEU);
+        // Populate slot 1 as an OpenGL bottom-up frame: bottom GL row (y=0) = red, top GL row (y=15) = blue.
+        auto* slot1_px = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(view.get()) +
+            sizeof(core::AgentExternalFrameHeader) +
+            core::kAgentFrameSlotBytes);
+        std::fill_n(slot1_px, 16U * 16U, 0x002288EEU);
+        std::fill_n(slot1_px, 16U, 0x00CC1122U);                 // GL row 0 -> screen bottom row (y = 15)
+        std::fill_n(slot1_px + 15U * 16U, 16U, 0x001166FFU);     // GL row 15 -> screen top row (y = 0)
         hdr->pid = 4242U;
         hdr->hwnd_id = hwnd_id;
-        hdr->width = 16U;
-        hdr->height = 16U;
-        hdr->stride_bytes = 64U;
+        hdr->slot_width[1] = 16U;
+        hdr->slot_height[1] = 16U;
+        hdr->slot_stride_bytes[1] = 64U;
+        hdr->slot_flags[1] = core::kExtFrameFlagBottomUp;
+        hdr->active_slot = 1U;
         hdr->captured_seq = 1ULL;
         MemoryBarrier();
 
         ctx.is_responsive = false;
+        ctx.high_priority_capture = false;
         ctx.window = &gl_win;
         EXPECT_TRUE(provider.ForbidsGdiPrint(ctx));
         EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PostGdi));
 
-        // Custom-class C++ OpenGL apps with an active `gl_frame.bin` producer also promote to `PreGdi`.
+        // Custom-class C++ OpenGL apps with an explicit `hwnd_id` promote that specific HWND to `PreGdi`.
         core::AgentWindowSummary custom_gl_win = gl_win;
         custom_gl_win.class_utf8 = "CustomEngineWnd";
         ctx.window = &custom_gl_win;
         EXPECT_TRUE(provider.ForbidsGdiPrint(ctx));
+
+        // Same-process Win32/AWT dialogs with a different `hwnd_id` (or when Java probe sets `hwnd_id == 0`)
+        // must NOT be hijacked by the 3D OpenGL buffer (`F-01`).
+        core::AgentWindowSummary same_pid_dialog = gl_win;
+        same_pid_dialog.hwnd_id = 0x9999ULL;
+        same_pid_dialog.class_utf8 = "#32770";
+        ctx.window = &same_pid_dialog;
+        EXPECT_TRUE(!provider.ForbidsGdiPrint(ctx));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PostGdi));
+
+        hdr->hwnd_id = 0ULL; // Java `-javaagent` probe mode
+        MemoryBarrier();
+        ctx.window = &gl_win;
+        EXPECT_TRUE(provider.ForbidsGdiPrint(ctx));
+        ctx.window = &same_pid_dialog;
+        EXPECT_TRUE(!provider.ForbidsGdiPrint(ctx));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
+        EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PostGdi));
+        hdr->hwnd_id = hwnd_id;
+        MemoryBarrier();
 
         core::AgentWindowSummary wrong_owner = gdi_win;
         ctx.window = &wrong_owner;
@@ -401,14 +480,57 @@ void TestGlShmPreGdiCaptureAndGdiBypass() {
         EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
         EXPECT_TRUE(!provider.TryCapture(ctx, worker::CaptureStage::PostGdi));
 
+        // Verify direct-to-viewport `canvas_origin` offset + 1-pass Y-flip + 0xFF alpha stamp.
+        std::vector<std::uint32_t> direct_slot(16U * 16U, 0U);
         ctx.window = &gl_win;
+        ctx.canvas_bgra = direct_slot.data();
+        ctx.canvas_w = 16;
+        ctx.canvas_h = 16;
+        ctx.canvas_origin = {4, 6};
+        ctx.viewport_rect = {4, 6, 16, 16};
+        ctx.allow_unchanged_skip = true;
         EXPECT_TRUE(provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
-        EXPECT_TRUE(ctx.content_captured);
-        EXPECT_TRUE(canvas[static_cast<std::size_t>(6) * 32U + 4U] == 0xFF2288EEU);
+        EXPECT_TRUE(ctx.content_captured && !ctx.unchanged_since_last_push);
+        EXPECT_TRUE(direct_slot[0] == 0xFF1166FFU);
+        EXPECT_TRUE(direct_slot[15U * 16U] == 0xFFCC1122U);
+
+        // Next PiP tick with unchanged `captured_seq` must short-circuit without re-copying pixels.
+        ctx.content_captured = false;
+        ctx.unchanged_since_last_push = false;
+        direct_slot[0] = 0U;
+        EXPECT_TRUE(provider.TryCapture(ctx, worker::CaptureStage::PreGdi));
+        EXPECT_TRUE(ctx.content_captured && ctx.unchanged_since_last_push);
+        EXPECT_TRUE(direct_slot[0] == 0U);
     }
 
     fs::remove_all(temp_dir, ec);
     EXPECT_TRUE(!fs::exists(temp_dir, ec));
+}
+
+void TestWindowScopedFrameCachePolicy() {
+    using isodesk::worker::ScreenCompositor;
+
+    std::uint64_t cached_hwnd = 0ULL;
+    int streak = 0;
+    bool should_store = false;
+
+    // Splash window `0x100` renders a valid loading frame.
+    EXPECT_TRUE(!ScreenCompositor::EvaluateFrameCachePolicy(0x100ULL, true, cached_hwnd, streak, should_store));
+    EXPECT_TRUE(should_store && cached_hwnd == 0x100ULL && streak == 0);
+
+    // Transient black frames on the SAME window `0x100` hold the previous valid frame up to `kMaxBlackFallbackStreak`.
+    for (int i = 0; i < ScreenCompositor::kMaxBlackFallbackStreak; ++i) {
+        EXPECT_TRUE(ScreenCompositor::EvaluateFrameCachePolicy(0x100ULL, false, cached_hwnd, streak, should_store));
+        EXPECT_TRUE(!should_store);
+    }
+    // Once TTL expires, fallback releases so intentional dark scenes are not frozen forever.
+    EXPECT_TRUE(!ScreenCompositor::EvaluateFrameCachePolicy(0x100ULL, false, cached_hwnd, streak, should_store));
+
+    // Re-prime splash window `0x100`, then switch to newly created main game window `0x200`:
+    // splash screen cache MUST immediately invalidate rather than sticking onto `0x200`.
+    EXPECT_TRUE(!ScreenCompositor::EvaluateFrameCachePolicy(0x100ULL, true, cached_hwnd, streak, should_store));
+    EXPECT_TRUE(!ScreenCompositor::EvaluateFrameCachePolicy(0x200ULL, false, cached_hwnd, streak, should_store));
+    EXPECT_TRUE(!should_store && cached_hwnd == 0ULL);
 }
 
 } // namespace
@@ -421,6 +543,7 @@ int main() {
     TestUiaPruningAndIsolatedAppArgs();
     TestFrameRingPerSlotConsistency();
     TestGlShmPreGdiCaptureAndGdiBypass();
+    TestWindowScopedFrameCachePolicy();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All iso_core unit tests passed.\n";

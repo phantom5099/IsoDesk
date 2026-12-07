@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(IsoDesk VERSION 0.2.0 LANGUAGES CXX)
 
+# Guard against double-UTF-8 mojibake in `msvc_deps_prefix` when configuring MSVC + Ninja across CP936 / CP65001 shells.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_CL_SHOWINCLUDES_PREFIX MATCHES "娉ㄦ剰")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  " CACHE INTERNAL "MSVC showIncludes prefix" FORCE)
+endif()
+
 option(ISODESK_BUILD_TESTS "Build offline unit and architecture tests" ON)
 option(ISODESK_ENABLE_ASAN "Enable MSVC AddressSanitizer" OFF)
 

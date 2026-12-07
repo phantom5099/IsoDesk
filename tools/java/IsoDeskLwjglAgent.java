@@ -66,9 +66,14 @@ public final class IsoDeskLwjglAgent {
 
             MappedByteBuffer buf;
             try (RandomAccessFile raf = new RandomAccessFile(frameFile, "rw")) {
-                buf = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, raf.length());
+                long len = raf.length();
+                long minBytes = 64L + (1920L * 1080L * 4L * 2L);
+                if (len < minBytes || len > Integer.MAX_VALUE) {
+                    return;
+                }
+                buf = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, len);
                 buf.order(ByteOrder.LITTLE_ENDIAN);
-                if (buf.getInt(0) != 0x49444546) {
+                if (buf.getInt(0) != 0x49444546 || buf.getInt(4) != 2) {
                     return;
                 }
             }

@@ -402,6 +402,13 @@ CdpFrameProvider::CdpFrameProvider(std::string_view profile_dir_utf8)
 
 CdpFrameProvider::~CdpFrameProvider() = default;
 
+bool CdpFrameProvider::SupportsDirectViewportCapture(const WindowCaptureContext& ctx) const noexcept {
+    return ctx.total_windows == 1U &&
+           !ctx.annotate_som &&
+           ctx.window != nullptr &&
+           ctx.window->class_utf8 == "Chrome_WidgetWin_1";
+}
+
 bool CdpFrameProvider::TryCapture(WindowCaptureContext& ctx, CaptureStage stage) noexcept {
     if (ctx.window == nullptr || ctx.window->class_utf8 != "Chrome_WidgetWin_1" || ctx.wic == nullptr) {
         return false;
@@ -439,8 +446,14 @@ bool CdpFrameProvider::TryCapture(WindowCaptureContext& ctx, CaptureStage stage)
         doc_rc = {rrc.left, rrc.top + 79, rrc.right - rrc.left, rrc.bottom - (rrc.top + 79)};
     }
 
-    const core::PxRect dst_rc = full_bleed_pip ? ctx.viewport_rect : doc_rc;
-    if (!win32::DecodeJpegIntoBgraRect(ctx.wic, jpg_bytes, ctx.canvas_bgra, ctx.canvas_w, ctx.canvas_h, dst_rc)) {
+    const core::PxRect screen_dst = full_bleed_pip ? ctx.viewport_rect : doc_rc;
+    const core::PxRect canvas_dst{
+        screen_dst.x - ctx.canvas_origin.x,
+        screen_dst.y - ctx.canvas_origin.y,
+        screen_dst.width,
+        screen_dst.height,
+    };
+    if (!win32::DecodeJpegIntoBgraRect(ctx.wic, jpg_bytes, ctx.canvas_bgra, ctx.canvas_w, ctx.canvas_h, canvas_dst)) {
         return false;
     }
 

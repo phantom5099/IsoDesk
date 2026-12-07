@@ -6,6 +6,7 @@
 #include <d2d1effects.h>
 #include <dispatcherqueue.h>
 #include <dwmapi.h>
+#include <dxgi1_3.h>
 #include <roapi.h>
 
 #pragma warning(push, 3)
@@ -218,6 +219,8 @@ struct FrostedGlassWindow::Impl {
     bool has_live_blur{false};
 
     win32::ComPtr<IDXGISwapChain1> swap_chain;
+    win32::UniqueHandle frame_latency_waitable;
+    UINT swap_chain_flags{0};
     win32::ComPtr<ID2D1DeviceContext> d2d_context;
     win32::ComPtr<ID2D1Bitmap1> target_bitmap;
 
@@ -375,15 +378,35 @@ core::Status FrostedGlassWindow::Bind(GraphicsDevice& gfx, HWND hwnd, core::PxSi
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
+    impl_->frame_latency_waitable.reset();
+    impl_->swap_chain_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     HRESULT hr = gfx.DxgiFactory()->CreateSwapChainForComposition(
         gfx.D3DDevice(),
         &desc,
         nullptr,
         &impl_->swap_chain);
     if (FAILED(hr)) {
+        desc.Flags = 0;
+        impl_->swap_chain_flags = 0;
+        hr = gfx.DxgiFactory()->CreateSwapChainForComposition(
+            gfx.D3DDevice(),
+            &desc,
+            nullptr,
+            &impl_->swap_chain);
+    }
+    if (FAILED(hr)) {
         return std::unexpected(
             win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "CreateSwapChainForComposition failed"));
+    }
+
+    if ((impl_->swap_chain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0U) {
+        win32::ComPtr<IDXGISwapChain2> sc2;
+        if (SUCCEEDED(impl_->swap_chain.As(&sc2)) && sc2) {
+            (void)sc2->SetMaximumFrameLatency(1U);
+            impl_->frame_latency_waitable.reset(sc2->GetFrameLatencyWaitableObject());
+        }
     }
 
     ISODESK_TRY(impl_->BindSwapChainTarget());
@@ -420,7 +443,7 @@ core::Status FrostedGlassWindow::Resize(core::PxSize size_px) {
         static_cast<UINT>(impl_->size_px.width),
         static_cast<UINT>(impl_->size_px.height),
         DXGI_FORMAT_UNKNOWN,
-        0);
+        impl_->swap_chain_flags);
     if (FAILED(hr)) {
         return std::unexpected(win32::HrToError(hr, core::ErrorDomain::GraphicsD3D, "ResizeBuffers failed"));
     }
@@ -486,6 +509,10 @@ void FrostedGlassWindow::SetVisualTransform(
 ID2D1DeviceContext* FrostedGlassWindow::BeginDraw() noexcept {
     if (!impl_->d2d_context) {
         return nullptr;
+    }
+    // Consume the 1-frame waitable swapchain semaphore token strictly 1:1 with `EndDrawAndPresent` (`Present`).
+    if (impl_->frame_latency_waitable) {
+        (void)WaitForSingleObjectEx(impl_->frame_latency_waitable.get(), 32, FALSE);
     }
     impl_->d2d_context->BeginDraw();
     impl_->d2d_context->SetTransform(D2D1::Matrix3x2F::Identity());

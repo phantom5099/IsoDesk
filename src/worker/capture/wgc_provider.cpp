@@ -142,8 +142,8 @@ bool WgcFrameProvider::TryCapture(WindowCaptureContext& ctx, CaptureStage stage)
         }
         d3d_ctx->CopyResource(stage_tex.Get(), src_tex.Get());
 
-        const int win_x = ctx.window->bounds_px.x;
-        const int win_y = ctx.window->bounds_px.y;
+        const int win_x = ctx.window->bounds_px.x - ctx.canvas_origin.x;
+        const int win_y = ctx.window->bounds_px.y - ctx.canvas_origin.y;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         bool copied = false;
         if (SUCCEEDED(d3d_ctx->Map(stage_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData != nullptr) {

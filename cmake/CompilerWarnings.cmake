@@ -9,8 +9,11 @@ function(isodesk_apply_compiler_settings target_name)
             /Zc:__cplusplus
             /Zc:preprocessor
             /EHsc
-            /MP
         )
+        # Ninja already parallelizes per-TU compilation; `/MP` spawns unmanaged `cl.exe` workers that interfere with job scheduling.
+        if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+            target_compile_options(${target_name} PRIVATE /MP)
+        endif()
         target_compile_definitions(${target_name} PRIVATE
             UNICODE
             _UNICODE

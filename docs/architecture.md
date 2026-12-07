@@ -73,11 +73,11 @@ Windows 按 **Session（会话空间）** 隔离 `win32k` 实例：
 - **启动参数自动注入**：`BuildIsolatedAppArgs` 自动为 Edge、Chrome、Brave、VS Code 等注入独立 `--user-data-dir`（避免与宿主机单实例锁冲突）以及 `--disable-direct-composition --disable-features=DirectComposition,CalculateNativeWinOcclusion --force-renderer-accessibility`。
 - **持久化无互斥 CDP 通道**：`CdpPersistentClient` 自动发现 `browser_profile`、`%TEMP%`（Playwright / Puppeteer）及 `%LOCALAPPDATA%` 下的 `DevToolsActivePort`，复用单条长连接 WebSocket 挂载 Browser 级端点（`/devtools/browser/<id>` + `Target.attachToTarget(flatten: true)`），在不挤占外部调试器的前提下以低延迟推送高清页面帧，并保留上一有效帧防止页面跳转瞬间闪黑。
 
-### 3. OpenGL / LWJGL 3D 应用按需零损耗直采
-隔离会话启动时创建共享内存映射槽 `gl_frame.bin`（通过环境变量 `ISODESK_GL_FRAME_FILE` 暴露）。平时渲染循环仅执行一次 `uint64` 序号比对（开销 `< 5 ns`），仅在画中画小窗打开或 AI 调用 `desktop_observe` 请求新帧（递增 `request_seq`）时才回读帧缓冲：
+### 3. OpenGL / LWJGL 3D 应用异步双缓冲直采
+隔离会话启动时创建双槽共享内存映射 `gl_frame.bin`（v2 协议，通过环境变量 `ISODESK_GL_FRAME_FILE` 暴露）。画中画隐藏且无 `desktop_observe` 请求时（`stream_target_fps == 0`），渲染循环仅执行两次内存映射标量比对（开销 `< 5 ns`）；画中画处于紧凑态（`30 FPS`）或展开接管态（`60 FPS`）时，按目标帧率驱动无撕裂双槽推送：
 
-- **Java / LWJGL（Minecraft 等）**：构建阶段在检测到 JDK 25+ 时自动编译 `isodesk-lwjgl-tap.jar`（利用 JDK 25 `java.lang.classfile` 在类加载期织入 `SDLVideo.SDL_GL_SwapWindow` / `GLFW.glfwSwapBuffers` 与离屏 FBO Blit 点位），并通过隔离会话内的 `JDK_JAVA_OPTIONS` 自动挂载。
-- **原生 C / C++ OpenGL 程序**：只需包含头文件 `include/isodesk_gl_present.hpp`，在 `SwapBuffers(hdc)` 前调用一行代码即可接入实时画面回传：
+- **Java / LWJGL（Minecraft 等）**：构建阶段在检测到 JDK 25+ 时自动编译 `isodesk-lwjgl-tap.jar`（通过 `java.lang.classfile` 与 `Can-Set-Native-Method-Prefix` 覆盖 `SDLVideo` / `GLFW` 换帧、离屏 FBO Blit 及 `GL45C` / `GL30C` 核心 Native 入口），利用按 `(window, glContext)` 绑定的双 `GL_PIXEL_PACK_BUFFER`（PBO）异步 DMA 回读，并在无头会话中把被休眠 DWM 节流至 ~24Hz 的 `SwapInterval != 0` 转换为 60Hz 虚拟 VSync 节拍。
+- **原生 C / C++ OpenGL 程序**：只需包含头文件 `include/isodesk_gl_present.hpp`，在 `SwapBuffers(hdc)` 前调用一行代码即可接入双缓冲实时画面回传：
 
 ```cpp
 #include "isodesk_gl_present.hpp"

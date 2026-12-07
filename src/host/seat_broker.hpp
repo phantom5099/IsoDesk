@@ -53,9 +53,18 @@ public:
         std::int64_t timeout_sec) override;
 
     [[nodiscard]] core::AgentSeatStatusSnapshot GetStatusSnapshot() const;
-    [[nodiscard]] const win32::FileBackedFrameRing& FrameRing() const noexcept { return frame_ring_; }
+    [[nodiscard]] std::uint32_t ActiveMirrorOwnerPid() const noexcept {
+        return mirror_owner_pid_.load(std::memory_order_acquire);
+    }
 
-    void SetPipStreamingActive(bool active) noexcept;
+    void SetPipStreamingFps(std::uint32_t target_fps) noexcept;
+    [[nodiscard]] bool ViewLatestFrameIfUpdated(
+        std::uint64_t& in_out_epoch,
+        std::uint64_t& in_out_seq,
+        core::PxPoint& out_last_action,
+        std::uint64_t& out_last_action_seq,
+        win32::FrameViewConsumerFn consumer) const;
+
     void SetAiPausedByHuman(bool paused) noexcept;
     [[nodiscard]] bool IsAiPausedByHuman() const noexcept;
     [[nodiscard]] bool IsAwaitingHumanHelp() const noexcept;
@@ -64,8 +73,6 @@ public:
     void RequestImmediateFrameRefreshAsync();
     void ReleaseSeatAsync();
     void PollExternalSeatMirror() noexcept;
-
-    static void ShutdownGlobalFailSafe() noexcept;
 
 private:
     struct ManagedTask {
@@ -117,7 +124,8 @@ private:
     std::vector<std::string> user_mounted_dirs_;
     bool seat_live_{false};
     bool mirror_mode_{false};
-    std::uint32_t mirror_owner_pid_{0};
+    std::atomic<std::uint32_t> mirror_owner_pid_{0};
+    std::atomic<std::uint32_t> desired_pip_fps_{0};
 
     mutable std::mutex human_mutex_;
     std::condition_variable human_cv_;

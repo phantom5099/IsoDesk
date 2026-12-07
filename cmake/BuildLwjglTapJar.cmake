@@ -58,7 +58,7 @@ if(ISODESK_JAVAC25_EXECUTABLE AND ISODESK_JAR25_EXECUTABLE)
     set(ISODESK_TAP_JAR_OUT "${CMAKE_CURRENT_BINARY_DIR}/isodesk-lwjgl-tap.jar")
 
     file(WRITE "${ISODESK_TAP_MANIFEST}"
-        "Manifest-Version: 1.0\nPremain-Class: isodesk.tap.IsoDeskLwjglAgent\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n"
+        "Manifest-Version: 1.0\nPremain-Class: isodesk.tap.IsoDeskLwjglAgent\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\nCan-Set-Native-Method-Prefix: true\n"
     )
 
     add_custom_command(
@@ -76,6 +76,7 @@ if(ISODESK_JAVAC25_EXECUTABLE AND ISODESK_JAR25_EXECUTABLE)
         COMMAND "${ISODESK_JAR25_EXECUTABLE}" cfm "${ISODESK_TAP_JAR_OUT}" "${ISODESK_TAP_MANIFEST}"
                 -C "${ISODESK_TAP_WORK_DIR}" .
         DEPENDS
+            "${ISODESK_TAP_MANIFEST}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/java/IsoDeskLwjglAgent.java"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/java/IsoDeskGlBridge.java"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/java/IsoDeskLwjglWeave25.java"

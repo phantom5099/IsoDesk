@@ -14,8 +14,6 @@ namespace isodesk::host {
 
 namespace {
 
-std::atomic<SeatBroker*> g_active_broker{nullptr};
-
 std::string NormalizeResolutionFlag(std::string_view raw_resolution) {
     if (const auto parsed = core::ParseResolutionSpec(raw_resolution); parsed.has_value()) {
         return std::format("{}x{}", parsed->width, parsed->height);
@@ -39,13 +37,6 @@ SeatBroker::SeatBroker(ToolRegistryBuilderFn registry_builder)
 
 SeatBroker::~SeatBroker() {
     StopServer();
-}
-
-void SeatBroker::ShutdownGlobalFailSafe() noexcept {
-    if (SeatBroker* b = g_active_broker.exchange(nullptr, std::memory_order_acq_rel); b != nullptr) {
-        b->StopServer();
-    }
-    AclLedger::RecoverStaleAgentSeatOnStartup();
 }
 
 void SeatBroker::ReapFinishedTasksLocked() {
@@ -91,63 +82,61 @@ bool SeatBroker::StartServer(HWND notify_hwnd, UINT notify_msg) noexcept {
     notify_hwnd_ = notify_hwnd;
     notify_msg_ = notify_msg;
     broker_pipe_name_ = win32::SddlPipe::BuildDefaultBrokerPipeName();
-    g_active_broker.store(this, std::memory_order_release);
 
     try {
         accept_thread_ = std::thread(&SeatBroker::AcceptLoop, this);
     } catch (...) {
         running_.store(false, std::memory_order_release);
-        g_active_broker.store(nullptr, std::memory_order_release);
         return false;
     }
     return true;
 }
 
 void SeatBroker::StopServer() noexcept {
-    const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-    accepting_tasks_.store(false, std::memory_order_release);
+    try {
+        const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+        accepting_tasks_.store(false, std::memory_order_release);
 
-    SeatBroker* expected = this;
-    (void)g_active_broker.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-
-    {
-        std::scoped_lock hlk(human_mutex_);
-        human_cancelled_ = true;
-        awaiting_human_ = false;
-        ai_paused_by_human_ = false;
-    }
-    human_cv_.notify_all();
-
-    if (was_running && !broker_pipe_name_.empty()) {
-        win32::UniqueHandle poke = win32::SddlPipe::ConnectPipeClient(broker_pipe_name_, 80);
-        (void)poke;
-    }
-
-    if (accept_thread_.joinable() && accept_thread_.get_id() != std::this_thread::get_id()) {
-        accept_thread_.join();
-    }
-
-    // Cancel blocking client pipe reads and join all background tasks BEFORE tearing down members (`F-03`).
-    std::vector<std::unique_ptr<ManagedTask>> tasks_to_join;
-    {
-        std::scoped_lock tlk(bg_tasks_mutex_);
-        for (HANDLE hp : active_client_pipes_) {
-            CancelIoEx(hp, nullptr);
-            DisconnectNamedPipe(hp);
+        {
+            std::scoped_lock hlk(human_mutex_);
+            human_cancelled_ = true;
+            awaiting_human_ = false;
+            ai_paused_by_human_ = false;
         }
-        tasks_to_join = std::move(bg_tasks_);
-    }
-    for (auto& t : tasks_to_join) {
-        if (t && t->worker.joinable() && t->worker.get_id() != std::this_thread::get_id()) {
-            t->worker.join();
-        }
-    }
+        human_cv_.notify_all();
 
-    {
-        std::scoped_lock lk(worker_rpc_mutex_);
-        if (seat_live_ || mirror_mode_) {
-            TeardownSeatLocked();
+        if (was_running && !broker_pipe_name_.empty()) {
+            win32::UniqueHandle poke = win32::SddlPipe::ConnectPipeClient(broker_pipe_name_, 80);
+            (void)poke;
         }
+
+        if (accept_thread_.joinable() && accept_thread_.get_id() != std::this_thread::get_id()) {
+            accept_thread_.join();
+        }
+
+        // Cancel blocking client pipe reads and join all background tasks BEFORE tearing down members (`F-03`).
+        std::vector<std::unique_ptr<ManagedTask>> tasks_to_join;
+        {
+            std::scoped_lock tlk(bg_tasks_mutex_);
+            for (HANDLE hp : active_client_pipes_) {
+                CancelIoEx(hp, nullptr);
+                DisconnectNamedPipe(hp);
+            }
+            tasks_to_join = std::move(bg_tasks_);
+        }
+        for (auto& t : tasks_to_join) {
+            if (t && t->worker.joinable() && t->worker.get_id() != std::this_thread::get_id()) {
+                t->worker.join();
+            }
+        }
+
+        {
+            std::scoped_lock lk(worker_rpc_mutex_);
+            if (seat_live_ || mirror_mode_) {
+                TeardownSeatLocked();
+            }
+        }
+    } catch (...) {
     }
 }
 
@@ -266,7 +255,7 @@ core::Status SeatBroker::EnsureSeatLocked(
     if (mirror_mode_) {
         frame_ring_.Close();
         mirror_mode_ = false;
-        mirror_owner_pid_ = 0;
+        mirror_owner_pid_.store(0U, std::memory_order_release);
         exchange_dir_utf8_.clear();
     }
 
@@ -352,12 +341,13 @@ core::Status SeatBroker::EnsureSeatLocked(
             core::ErrorCode::SystemCallFailed,
             "Failed to initialize file-backed shared frame ring"));
     }
+    frame_ring_.SetPipTargetFps(desired_pip_fps_.load(std::memory_order_acquire));
 
     const bool want_iso = (preferred_backend != "host_window");
     const bool can_iso = want_iso && mxc_.IsIsolationSessionAvailable();
     if (preferred_backend == "isolation_session" && !can_iso) {
         frame_ring_.Close();
-        std::filesystem::remove_all(exchange_dir, ec);
+        AclLedger::RemoveExchangeDirectoryCleanly(exchange_dir_utf8_);
         exchange_dir_utf8_.clear();
         std::scoped_lock slk(status_mutex_);
         status_.state = core::AgentSeatState::Faulted;
@@ -374,7 +364,7 @@ core::Status SeatBroker::EnsureSeatLocked(
         auto prov_res = mxc_.ProvisionIsolationSession();
         if (!prov_res) {
             frame_ring_.Close();
-            std::filesystem::remove_all(exchange_dir, ec);
+            AclLedger::RemoveExchangeDirectoryCleanly(exchange_dir_utf8_);
             exchange_dir_utf8_.clear();
             std::scoped_lock slk(status_mutex_);
             status_.state = core::AgentSeatState::Faulted;
@@ -594,7 +584,7 @@ void SeatBroker::TeardownSeatLocked() noexcept {
     if (mirror_mode_) {
         frame_ring_.Close();
         mirror_mode_ = false;
-        mirror_owner_pid_ = 0;
+        mirror_owner_pid_.store(0U, std::memory_order_release);
         exchange_dir_utf8_.clear();
         {
             std::scoped_lock slk(status_mutex_);
@@ -607,7 +597,13 @@ void SeatBroker::TeardownSeatLocked() noexcept {
     seat_live_ = false;
     if (worker_pipe_) {
         const auto bye = core::JsonValue::MakeObject({{"op", core::JsonValue::MakeString("shutdown")}});
-        (void)win32::SddlPipe::SendFramedMessage(worker_pipe_.get(), core::McpProtocol::SerializeJson(bye));
+        if (win32::SddlPipe::SendFramedMessage(worker_pipe_.get(), core::McpProtocol::SerializeJson(bye))) {
+            // Wait briefly for `IsoDeskWorker` to join `pip_streamer` and unmap `frame_ring.bin` before deleting `seat_*`.
+            DWORD avail = 0;
+            for (int i = 0; i < 20 && PeekNamedPipe(worker_pipe_.get(), nullptr, 0, nullptr, &avail, nullptr); ++i) {
+                Sleep(20);
+            }
+        }
         DisconnectNamedPipe(worker_pipe_.get());
         worker_pipe_.reset();
     }
@@ -637,8 +633,7 @@ void SeatBroker::TeardownSeatLocked() noexcept {
     prov_info_ = {};
 
     if (!exchange_dir_utf8_.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(win32::Utf8ToWide(exchange_dir_utf8_), ec);
+        AclLedger::RemoveExchangeDirectoryCleanly(exchange_dir_utf8_);
         exchange_dir_utf8_.clear();
     }
     AclLedger::ClearPersistedSeatFailSafe();
@@ -775,7 +770,6 @@ core::McpToolCallResult SeatBroker::RequestHumanHelpTool(
             out.text_utf8 = st.error().Format();
             return out;
         }
-        frame_ring_.SetPipStreamingRequested(true);
         (void)CallWorkerRpcLocked(core::JsonValue::MakeObject({
             {"op", core::JsonValue::MakeString("refresh_frame")},
         }));
@@ -837,8 +831,36 @@ core::McpToolCallResult SeatBroker::RequestHumanHelpTool(
     return out;
 }
 
-void SeatBroker::SetPipStreamingActive(bool active) noexcept {
-    frame_ring_.SetPipStreamingRequested(active);
+void SeatBroker::SetPipStreamingFps(std::uint32_t target_fps) noexcept {
+    desired_pip_fps_.store(target_fps, std::memory_order_release);
+    frame_ring_.SetPipTargetFps(target_fps);
+}
+
+bool SeatBroker::ViewLatestFrameIfUpdated(
+    std::uint64_t& in_out_epoch,
+    std::uint64_t& in_out_seq,
+    core::PxPoint& out_last_action,
+    std::uint64_t& out_last_action_seq,
+    win32::FrameViewConsumerFn consumer) const {
+    std::uint32_t observed_sess = 0U;
+    const bool updated = frame_ring_.ViewLatestFrameIfUpdated(
+        in_out_epoch,
+        in_out_seq,
+        out_last_action,
+        out_last_action_seq,
+        [&](const core::FrameViewDescriptor& view) {
+            observed_sess = view.session_id;
+            if (consumer) {
+                consumer(view);
+            }
+        });
+    if (updated && observed_sess != 0U) {
+        std::scoped_lock slk(status_mutex_);
+        if (status_.state != core::AgentSeatState::Stopped && status_.session_id != observed_sess) {
+            const_cast<core::AgentSeatStatusSnapshot&>(status_).session_id = observed_sess;
+        }
+    }
+    return updated;
 }
 
 void SeatBroker::SetAiPausedByHuman(bool paused) noexcept {
@@ -918,8 +940,9 @@ void SeatBroker::ReleaseSeatAsync() {
     CompleteHumanHelp(true);
     LaunchBackgroundTask([this]() {
         std::scoped_lock lk(worker_rpc_mutex_);
-        if (mirror_mode_ && mirror_owner_pid_ != 0) {
-            if (win32::UniqueHandle hp(OpenProcess(PROCESS_TERMINATE, FALSE, mirror_owner_pid_)); hp) {
+        const std::uint32_t owner_pid = mirror_owner_pid_.load(std::memory_order_acquire);
+        if (mirror_mode_ && owner_pid != 0U) {
+            if (win32::UniqueHandle hp(OpenProcess(PROCESS_TERMINATE, FALSE, owner_pid)); hp) {
                 TerminateProcess(hp.get(), 0);
             }
         }
@@ -935,27 +958,49 @@ void SeatBroker::PollExternalSeatMirror() noexcept {
 
     ExternalSeatMirrorInfo ext{};
     if (AclLedger::QueryLiveExternalSeat(ext)) {
-        if (!mirror_mode_ || mirror_owner_pid_ != ext.owner_pid || exchange_dir_utf8_ != ext.exchange_dir_utf8) {
+        const std::uint32_t cur_owner = mirror_owner_pid_.load(std::memory_order_acquire);
+        if (!mirror_mode_ || cur_owner != ext.owner_pid || exchange_dir_utf8_ != ext.exchange_dir_utf8) {
             const std::filesystem::path ring_path =
                 std::filesystem::path(win32::Utf8ToWide(ext.exchange_dir_utf8)) / L"frame_ring.bin";
             std::error_code ec;
             if (std::filesystem::exists(ring_path, ec) && frame_ring_.OpenOrCreate(ring_path.wstring(), false)) {
                 mirror_mode_ = true;
-                mirror_owner_pid_ = ext.owner_pid;
+                mirror_owner_pid_.store(ext.owner_pid, std::memory_order_release);
                 exchange_dir_utf8_ = ext.exchange_dir_utf8;
-                frame_ring_.SetPipStreamingRequested(true);
+                frame_ring_.SetPipTargetFps(desired_pip_fps_.load(std::memory_order_acquire));
+                const std::uint32_t ring_sess = frame_ring_.SessionId();
+                const std::uint32_t resolved_sess = ring_sess != 0U ? ring_sess : ext.session_id;
                 {
                     std::scoped_lock slk(status_mutex_);
-                    status_.state = core::AgentSeatState::AgentActive;
+                    status_.state = resolved_sess != 0U
+                        ? core::AgentSeatState::AgentActive
+                        : core::AgentSeatState::Starting;
                     status_.backend = ext.sandbox_id.empty()
                         ? core::AgentBackendKind::HostWindow
                         : core::AgentBackendKind::IsolationSession;
-                    status_.session_id = ext.session_id != 0 ? ext.session_id : 1U;
+                    status_.session_id = resolved_sess;
                     status_.seat_id_utf8 = ext.sandbox_id;
                     status_.agent_user_utf8 = "mirror";
                     status_.last_tool_utf8 = "同步外部 AI 工位画面";
                 }
                 NotifyUi();
+            }
+        } else {
+            const std::uint32_t ring_sess = frame_ring_.SessionId();
+            const std::uint32_t resolved_sess = ring_sess != 0U ? ring_sess : ext.session_id;
+            if (resolved_sess != 0U) {
+                bool changed = false;
+                {
+                    std::scoped_lock slk(status_mutex_);
+                    if (status_.session_id != resolved_sess || status_.state == core::AgentSeatState::Starting) {
+                        status_.session_id = resolved_sess;
+                        status_.state = core::AgentSeatState::AgentActive;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    NotifyUi();
+                }
             }
         }
     } else if (mirror_mode_) {

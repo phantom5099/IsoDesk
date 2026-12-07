@@ -10,7 +10,9 @@
 #include <objbase.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -60,6 +62,14 @@ int WINAPI wWinMain(
                 Sleep(25);
             }
         }
+        if (!frame_ring.IsOpen()) {
+            return 3;
+        }
+
+        DWORD worker_session_id = 0;
+        if (ProcessIdToSessionId(GetCurrentProcessId(), &worker_session_id)) {
+            frame_ring.SetSessionId(worker_session_id);
+        }
 
         isodesk::worker::WorkerRpcEngine engine;
         (void)engine.Initialize(profile_dir_utf8, host_mode, initial_resolution);
@@ -67,21 +77,82 @@ int WINAPI wWinMain(
 
         std::mutex engine_mutex;
         std::atomic<bool> alive{true};
+        isodesk::win32::UniqueHandle stop_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 
-        // Use `std::try_to_lock` (`S-W04`) so background 8fps PiP refreshes never block synchronous MCP RPCs.
+        // High-resolution deadline-paced streamer (30 FPS compact / 60 FPS expanded / 0% idle when hidden)
+        // using `std::try_to_lock` (`S-W04`) so background refreshes never delay synchronous MCP RPCs.
         std::thread pip_streamer([&]() {
             isodesk::win32::ScopedCoInit thread_coinit(COINIT_MULTITHREADED);
+            isodesk::win32::UniqueHandle hi_timer(CreateWaitableTimerExW(
+                nullptr,
+                nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS));
+            if (!hi_timer) {
+                hi_timer.reset(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+            }
+
+            auto next_deadline = std::chrono::steady_clock::now();
+            std::uint32_t prev_fps = 0U;
+
             while (alive.load(std::memory_order_acquire)) {
-                if (frame_ring.IsPipStreamingRequested()) {
-                    {
+                const std::uint32_t target_fps = std::clamp(frame_ring.PipTargetFps(), 0U, 120U);
+                if (target_fps == 0U) {
+                    if (prev_fps != 0U) {
                         std::unique_lock lk(engine_mutex, std::try_to_lock);
                         if (lk.owns_lock()) {
-                            engine.RefreshPipFrameOnly(frame_ring);
+                            engine.SyncPipStreamTargetFps(0U);
+                            prev_fps = 0U;
                         }
                     }
-                    Sleep(125);
+                    if (stop_event && WaitForSingleObject(stop_event.get(), 120) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                    if (!stop_event) {
+                        Sleep(120);
+                    }
+                    next_deadline = std::chrono::steady_clock::now();
+                    continue;
+                }
+
+                const auto period = std::chrono::nanoseconds(1'000'000'000LL / target_fps);
+                if (target_fps != prev_fps) {
+                    prev_fps = target_fps;
+                    next_deadline = std::chrono::steady_clock::now();
+                }
+
+                {
+                    std::unique_lock lk(engine_mutex, std::try_to_lock);
+                    if (lk.owns_lock()) {
+                        engine.RefreshPipFrameOnly(frame_ring);
+                    }
+                }
+
+                next_deadline += period;
+                const auto now = std::chrono::steady_clock::now();
+                if (next_deadline <= now) {
+                    next_deadline = now + std::chrono::milliseconds(1);
+                }
+                const auto wait_100ns = std::max<LONGLONG>(
+                    5000LL,
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(next_deadline - now).count() / 100LL);
+
+                if (hi_timer && stop_event) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -wait_100ns;
+                    SetWaitableTimer(hi_timer.get(), &due, 0, nullptr, nullptr, FALSE);
+                    HANDLE waits[2] = {stop_event.get(), hi_timer.get()};
+                    if (WaitForMultipleObjects(2, waits, FALSE, 100) == WAIT_OBJECT_0) {
+                        break;
+                    }
                 } else {
-                    Sleep(250);
+                    const DWORD wait_ms = std::max<DWORD>(1U, static_cast<DWORD>(wait_100ns / 10000LL));
+                    if (stop_event && WaitForSingleObject(stop_event.get(), wait_ms) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                    if (!stop_event) {
+                        Sleep(wait_ms);
+                    }
                 }
             }
         });
@@ -109,10 +180,14 @@ int WINAPI wWinMain(
         }
 
         alive.store(false, std::memory_order_release);
+        if (stop_event) {
+            SetEvent(stop_event.get());
+        }
         if (pip_streamer.joinable()) {
             pip_streamer.join();
         }
 
+        engine.SyncPipStreamTargetFps(0U);
         frame_ring.Close();
     }
 
